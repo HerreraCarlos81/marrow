@@ -1,0 +1,484 @@
+namespace marrow.sync
+
+const MAX_RETRIES: i64 = 5
+
+/// Effect boundary for remote synchronization backends.
+///   - RemoteSync.Noop      -> offline mode (default, zero network I/O)
+///   - RemoteSync.Firestore -> online mode using Firebase Firestore REST API
+///   - In-memory mock layer   -> used in deterministic multi-device convergence tests
+pub service RemoteSync {
+fn pull_vocab() -> marrow.types.RemoteVocabSnapshot fails { marrow.types.MarrowError }
+
+/// Atomically allocates word -> code in the remote canonical dictionary using
+/// dual-document preconditions (exists: false on BOTH vocab_words/{word} AND
+/// vocab_codes/{code}). If another device won the race, fails with SyncConflict.
+fn allocate_word(entry: marrow.types.VocabEntry) fails { marrow.types.MarrowError }
+
+fn push_memory(record: marrow.types.MemoryRecord) fails { marrow.types.MarrowError }
+fn pull_memories() -> Vec<marrow.types.MemoryRecord> fails { marrow.types.MarrowError }
+
+/// Only called when the user explicitly opts in with --sync-vault.
+fn push_vault_entry(entry: marrow.types.VaultEntry) fails { marrow.types.MarrowError }
+fn pull_vault_entries() -> Vec<marrow.types.VaultEntry> fails { marrow.types.MarrowError }
+}
+
+/// Offline-first no-op layer.
+pub layer RemoteSync.Noop: RemoteSync {
+fn pull_vocab() -> marrow.types.RemoteVocabSnapshot fails { marrow.types.MarrowError } {
+fail marrow.types.MarrowError.Config { message: "Firebase sync is not configured. Set MARROW_FIREBASE_PROJECT, MARROW_FIREBASE_TOKEN, and MARROW_FIREBASE_UID." }
+}
+fn allocate_word(_entry: marrow.types.VocabEntry) fails { marrow.types.MarrowError } {
+fail marrow.types.MarrowError.Config { message: "Firebase sync is disabled." }
+}
+fn push_memory(_record: marrow.types.MemoryRecord) fails { marrow.types.MarrowError } { () }
+fn pull_memories() -> Vec<marrow.types.MemoryRecord> fails { marrow.types.MarrowError } { [] }
+fn push_vault_entry(_entry: marrow.types.VaultEntry) fails { marrow.types.MarrowError } { () }
+fn pull_vault_entries() -> Vec<marrow.types.VaultEntry> fails { marrow.types.MarrowError } { [] }
+}
+
+/// Canonical reconciliation algorithm (pure coordination over Blood effects).
+///
+/// Whenever a user connects a device to Firebase (first time or subsequent syncs):
+///   1. Pull the user's canonical Firebase Base62 vocabulary.
+///   2. For every local word:
+///        - If it ALREADY exists in Firebase -> map local_code -> remote_code.
+///        - If it is NEW (only local) -> atomically allocate the next free Base62
+///          code in Firebase (retrying on SyncConflict if another device raced us).
+///   3. Atomically replace the local vocab table and RE-ENCODE ALL local memories
+///      so every local file matches the exact same canonical Firebase Base62 standard!
+///   4. Push newly reformulated local memories and pull missing/newer remote memories.
+///   5. Optionally sync vault.db entries ONLY if sync_vault == true.
+pub fn reconcile_and_sync(sync_vault: bool) -> marrow.types.SyncReport
+needs { marrow.store.MemoryStore, marrow.store.VaultStore, RemoteSync }
+fails { marrow.types.MarrowError }
+{
+let attempt: i64 = 0
+
+while attempt < MAX_RETRIES {
+let remote = RemoteSync.pull_vocab()?
+let local_entries = marrow.store.MemoryStore.list_vocab()?
+
+// Build lookup maps for the canonical remote vocabulary.
+let canonical_by_word: Map<str, marrow.types.VocabEntry> = Map.new()
+let canonical_by_code: Map<str, str> = Map.new()
+let max_seq: i64 = -1
+let canonical_list: Vec<marrow.types.VocabEntry> = []
+
+for r in remote.entries {
+canonical_by_word.insert(r.word.clone(), r.clone())
+canonical_by_code.insert(r.code.clone(), r.word.clone())
+if r.seq > max_seq { max_seq = r.seq }
+canonical_list.push(marrow.types.VocabEntry {
+code: r.code.clone(),
+word: r.word.clone(),
+seq: r.seq,
+is_canonical: 1,
+})
+}
+
+let remap: Map<str, str> = Map.new()
+let remapped_count: i64 = 0
+let allocated_count: i64 = 0
+let next_seq = max_seq + 1
+let had_conflict = false
+
+for l in local_entries {
+match canonical_by_word.get_view(l.word.clone()) {
+.Some(remote_entry) => {
+// Word already exists in Firebase: converge local code -> canonical remote code.
+if l.code != remote_entry.code {
+remap.insert(l.code.clone(), remote_entry.code.clone())
+remapped_count = remapped_count + 1
+}
+}
+.None => {
+// Word is brand new globally: find the next free Base62 code and allocate atomically.
+while canonical_by_code.get_view(marrow.base62.encode_u64(next_seq.to_u64())) is .Some(_) {
+next_seq = next_seq + 1
+}
+let new_code = marrow.base62.encode_u64(next_seq.to_u64())
+let candidate = marrow.types.VocabEntry {
+code: new_code.clone(),
+word: l.word.clone(),
+seq: next_seq,
+is_canonical: 1,
+}
+
+try {
+RemoteSync.allocate_word(candidate.clone())?
+canonical_by_word.insert(candidate.word.clone(), candidate.clone())
+canonical_by_code.insert(candidate.code.clone(), candidate.word.clone())
+canonical_list.push(candidate)
+if l.code != new_code {
+remap.insert(l.code.clone(), new_code.clone())
+remapped_count = remapped_count + 1
+}
+allocated_count = allocated_count + 1
+next_seq = next_seq + 1
+} catch {
+marrow.types.MarrowError.SyncConflict { .. } => {
+// Another device allocated this word or code concurrently — retry from fresh pull!
+had_conflict = true
+break
+}
+other => fail other
+}
+}
+}
+}
+
+if had_conflict {
+attempt = attempt + 1
+continue
+}
+
+// Phase 3: Reformulate ALL local memories in a single atomic SQLite transaction.
+let new_epoch = remote.epoch + (if allocated_count > 0 { 1 } else { 0 })
+let rewritten = marrow.store.MemoryStore.reencode_all(canonical_list, remap, new_epoch)?
+
+// Phase 4: Push reformulated unsynced local memories, then pull remote memories.
+let unsynced = marrow.store.MemoryStore.list_unsynced_memories()?
+let pushed_ids: Vec<str> = []
+for m in unsynced {
+RemoteSync.push_memory(m.clone())?
+pushed_ids.push(m.id.clone())
+}
+if pushed_ids.len() > 0 {
+marrow.store.MemoryStore.mark_memories_synced(pushed_ids.clone())?
+}
+
+let remote_memories = RemoteSync.pull_memories()?
+for rm in remote_memories {
+marrow.store.MemoryStore.upsert_remote_memory(rm)?
+}
+
+// Phase 5: Optional Vault sync (OFF by default for safety!).
+let vault_synced: i64 = 0
+if sync_vault {
+let local_vault = marrow.store.VaultStore.list_entries()?
+for ve in local_vault {
+RemoteSync.push_vault_entry(ve)?
+vault_synced = vault_synced + 1
+}
+let remote_vault = RemoteSync.pull_vault_entries()?
+marrow.store.VaultStore.put_entries(remote_vault.clone())?
+vault_synced = vault_synced + (remote_vault.len().to_i64())
+}
+
+return marrow.types.SyncReport {
+remote_vocab_pulled: remote.entries.len().to_i64(),
+new_words_allocated: allocated_count,
+local_codes_remapped: remapped_count,
+local_memories_reencoded: rewritten,
+memories_pushed: pushed_ids.len().to_i64(),
+memories_pulled: remote_memories.len().to_i64(),
+vault_entries_synced: vault_synced,
+new_vocab_epoch: new_epoch,
+retries: attempt,
+}
+}
+
+fail marrow.types.MarrowError.SyncConflict {
+message: "Exceeded maximum retries ($MAX_RETRIES) while converging canonical vocabulary."
+}
+}
+
+// ---------------------------------------------------------------------------
+// Firebase Firestore REST API layer
+// ---------------------------------------------------------------------------
+// Security reminder: Blood's TLS is pre-alpha and unaudited.
+// For sensitive environments, route traffic through a local TLS-terminating proxy
+// (e.g. Caddy/nginx) and override base_url.
+//
+// Collection layout inside Firestore:
+//   projects/{project}/databases/(default)/documents/users/{uid}/
+//     - marrow_vocab_words/{url_encoded_word}   (fields: code, word, seq)
+//     - marrow_vocab_codes/{base62_code}        (fields: code, word, seq)
+//     - marrow_memories/{memory_id}             (fields: id, namespace, tags, encoded, ...)
+//     - marrow_vault/{vault_id}                 (only written if --sync-vault)
+
+pub struct FirestoreConfig {
+pub project_id: str,
+pub uid: str,
+pub bearer_token: str,
+pub base_url: str = "https://firestore.googleapis.com",
+}
+
+priv fn doc_root(cfg: FirestoreConfig) -> str {
+"projects/${cfg.project_id}/databases/(default)/documents/users/${cfg.uid}"
+}
+
+/// Minimal percent-encoding so arbitrary UTF-8 words can safely be Firestore doc IDs.
+priv fn url_encode(s: str) -> str {
+let out = std.bytes.Bytes.new()
+for b in std.bytes.of_str(s) {
+let safe = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 95
+if safe {
+out.push_byte(b)
+} else {
+let hex = "0123456789ABCDEF"
+let hi = ((b >> 4) & 0x0F).to_u64()
+let lo = (b & 0x0F).to_u64()
+out.push_str("%")
+out.push_str(hex[hi..hi + 1])
+out.push_str(hex[lo..lo + 1])
+}
+}
+out.into_str_lossy()
+}
+
+priv fn json_escape(s: str) -> str {
+let out = std.bytes.Bytes.new()
+for b in std.bytes.of_str(s) {
+match b {
+34 => out.push_str("\\\"")
+92 => out.push_str("\\\\")
+10 => out.push_str("\n")
+13 => out.push_str("\r")
+9 => out.push_str("\t")
+_ => out.push_byte(b)
+}
+}
+out.into_str_lossy()
+}
+
+pub layer RemoteSync.Firestore(cfg: FirestoreConfig): RemoteSync needs { http.Client } {
+fn pull_vocab() -> marrow.types.RemoteVocabSnapshot fails { marrow.types.MarrowError } {
+let url = "${cfg.base_url}/v1/${doc_root(cfg.clone())}/marrow_vocab_words?pageSize=1000"
+let resp = try {
+http.Client.get(url, headers: [("Authorization", "Bearer ${cfg.bearer_token}")])?
+} catch { e =>
+fail marrow.types.MarrowError.Sync { message: "Firestore pull_vocab failed: $e" }
+}
+
+if resp.status == 404 {
+return marrow.types.RemoteVocabSnapshot { entries: [], epoch: 0 }
+}
+if resp.status >= 400 {
+fail marrow.types.MarrowError.Sync { message: "Firestore HTTP ${resp.status}: ${std.text.from_utf8_lossy(resp.body)}" }
+}
+
+parse_firestore_vocab_list(std.text.from_utf8_lossy(resp.body))?
+}
+
+fn allocate_word(entry: marrow.types.VocabEntry) fails { marrow.types.MarrowError } {
+let root = doc_root(cfg.clone())
+let word_doc = "${root}/marrow_vocab_words/${url_encode(entry.word.clone())}"
+let code_doc = "${root}/marrow_vocab_codes/${entry.code}"
+let w_esc = json_escape(entry.word.clone())
+let c_esc = json_escape(entry.code.clone())
+let seq = entry.seq
+
+// Atomic dual-document Firestore :commit with currentDocument.exists: false.
+// Guarantees a strict 1-to-1 bijection between words and Base62 codes across all devices.
+let body = "{\"writes\":["
+body.push("{\"update\":{\"name\":\"${word_doc}\",\"fields\":{\"word\":{\"stringValue\":\"${w_esc}\"},\"code\":{\"stringValue\":\"${c_esc}\"},\"seq\":{\"integerValue\":\"${seq}\"}}},\"currentDocument\":{\"exists\":false}},")
+body.push("{\"update\":{\"name\":\"${code_doc}\",\"fields\":{\"word\":{\"stringValue\":\"${w_esc}\"},\"code\":{\"stringValue\":\"${c_esc}\"},\"seq\":{\"integerValue\":\"${seq}\"}}},\"currentDocument\":{\"exists\":false}}")
+body.push("]}")
+
+let url = "${cfg.base_url}/v1/projects/${cfg.project_id}/databases/(default)/documents:commit"
+let resp = try {
+http.Client.post(url, http.ClientBody.Json { data: body }, headers: [
+("Authorization", "Bearer ${cfg.bearer_token}"),
+("Content-Type", "application/json"),
+])?
+} catch { e =>
+fail marrow.types.MarrowError.Sync { message: "Firestore allocate_word failed: $e" }
+}
+
+if resp.status == 400 || resp.status == 409 || resp.status == 412 {
+fail marrow.types.MarrowError.SyncConflict { message: "Concurrent allocation conflict for '${entry.word}' -> '${entry.code}'" }
+}
+if resp.status >= 400 {
+fail marrow.types.MarrowError.Sync { message: "Firestore commit HTTP ${resp.status}: ${std.text.from_utf8_lossy(resp.body)}" }
+}
+}
+
+fn push_memory(record: marrow.types.MemoryRecord) fails { marrow.types.MarrowError } {
+let url = "${cfg.base_url}/v1/${doc_root(cfg.clone())}/marrow_memories/${url_encode(record.id.clone())}"
+let body = "{\"fields\":{"
+body.push("\"id\":{\"stringValue\":\"${json_escape(record.id)}\"},")
+let ns_esc = json_escape(record.r#namespace)
+body.push("\"namespace\":{\"stringValue\":\"${ns_esc}\"},")
+body.push("\"tags\":{\"stringValue\":\"${json_escape(record.tags)}\"},")
+body.push("\"encoded\":{\"stringValue\":\"${json_escape(record.encoded)}\"},")
+body.push("\"raw_bytes\":{\"integerValue\":\"${record.raw_bytes}\"},")
+body.push("\"encoded_bytes\":{\"integerValue\":\"${record.encoded_bytes}\"},")
+body.push("\"vocab_epoch\":{\"integerValue\":\"${record.vocab_epoch}\"},")
+body.push("\"updated_at\":{\"integerValue\":\"${record.updated_at}\"}")
+body.push("}}" )
+
+let resp = try {
+http.Client.patch(url, http.ClientBody.Json { data: body }, headers: [
+("Authorization", "Bearer ${cfg.bearer_token}"),
+("Content-Type", "application/json"),
+])?
+} catch { e =>
+fail marrow.types.MarrowError.Sync { message: "Firestore push_memory failed: $e" }
+}
+if resp.status >= 400 {
+fail marrow.types.MarrowError.Sync { message: "Firestore push HTTP ${resp.status}: ${std.text.from_utf8_lossy(resp.body)}" }
+}
+}
+
+fn pull_memories() -> Vec<marrow.types.MemoryRecord> fails { marrow.types.MarrowError } {
+let url = "${cfg.base_url}/v1/${doc_root(cfg.clone())}/marrow_memories?pageSize=1000"
+let resp = try {
+http.Client.get(url, headers: [("Authorization", "Bearer ${cfg.bearer_token}")])?
+} catch { e =>
+fail marrow.types.MarrowError.Sync { message: "Firestore pull_memories failed: $e" }
+}
+if resp.status == 404 { return [] }
+if resp.status >= 400 {
+fail marrow.types.MarrowError.Sync { message: "Firestore pull HTTP ${resp.status}: ${std.text.from_utf8_lossy(resp.body)}" }
+}
+parse_firestore_memory_list(std.text.from_utf8_lossy(resp.body))?
+}
+
+fn push_vault_entry(entry: marrow.types.VaultEntry) fails { marrow.types.MarrowError } {
+let url = "${cfg.base_url}/v1/${doc_root(cfg.clone())}/marrow_vault/${url_encode(entry.id.clone())}"
+let body = "{\"fields\":{"
+body.push("\"id\":{\"stringValue\":\"${json_escape(entry.id)}\"},")
+body.push("\"kind\":{\"stringValue\":\"${json_escape(entry.kind)}\"},")
+body.push("\"value\":{\"stringValue\":\"${json_escape(entry.value)}\"},")
+body.push("\"created_at\":{\"integerValue\":\"${entry.created_at}\"}")
+body.push("}}")
+
+let resp = try {
+http.Client.patch(url, http.ClientBody.Json { data: body }, headers: [
+("Authorization", "Bearer ${cfg.bearer_token}"),
+("Content-Type", "application/json"),
+])?
+} catch { e =>
+fail marrow.types.MarrowError.Sync { message: "Firestore push_vault_entry failed: $e" }
+}
+if resp.status >= 400 {
+fail marrow.types.MarrowError.Sync { message: "Firestore vault push HTTP ${resp.status}: ${std.text.from_utf8_lossy(resp.body)}" }
+}
+}
+
+fn pull_vault_entries() -> Vec<marrow.types.VaultEntry> fails { marrow.types.MarrowError } {
+let url = "${cfg.base_url}/v1/${doc_root(cfg.clone())}/marrow_vault?pageSize=1000"
+let resp = try {
+http.Client.get(url, headers: [("Authorization", "Bearer ${cfg.bearer_token}")])?
+} catch { e =>
+fail marrow.types.MarrowError.Sync { message: "Firestore pull_vault_entries failed: $e" }
+}
+if resp.status == 404 { return [] }
+if resp.status >= 400 {
+fail marrow.types.MarrowError.Sync { message: "Firestore vault pull HTTP ${resp.status}: ${std.text.from_utf8_lossy(resp.body)}" }
+}
+parse_firestore_vault_list(std.text.from_utf8_lossy(resp.body))?
+}
+}
+
+// ---------------------------------------------------------------------------
+// Firestore REST JSON parsers (typed deserialization helpers)
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+priv struct FsString { pub stringValue: str = "" }
+
+@derive(std.Json)
+priv struct FsInt { pub integerValue: str = "0" }
+
+@derive(std.Json)
+priv struct FsVocabFields {
+pub word: FsString,
+pub code: FsString,
+pub seq: FsInt,
+}
+
+@derive(std.Json)
+priv struct FsVocabDoc { pub fields: FsVocabFields }
+
+@derive(std.Json)
+priv struct FsVocabList { pub documents: Vec<FsVocabDoc> = [] }
+
+@derive(std.Json)
+priv struct FsMemoryFields {
+pub id: FsString,
+pub r#namespace: FsString,
+pub tags: FsString,
+pub encoded: FsString,
+pub raw_bytes: FsInt,
+pub encoded_bytes: FsInt,
+pub vocab_epoch: FsInt,
+pub updated_at: FsInt,
+}
+
+@derive(std.Json)
+priv struct FsMemoryDoc { pub fields: FsMemoryFields }
+
+@derive(std.Json)
+priv struct FsMemoryList { pub documents: Vec<FsMemoryDoc> = [] }
+
+@derive(std.Json)
+priv struct FsVaultFields {
+pub id: FsString,
+pub kind: FsString,
+pub value: FsString,
+pub created_at: FsInt,
+}
+
+@derive(std.Json)
+priv struct FsVaultDoc { pub fields: FsVaultFields }
+
+@derive(std.Json)
+priv struct FsVaultList { pub documents: Vec<FsVaultDoc> = [] }
+
+priv fn parse_firestore_vocab_list(body: str) -> marrow.types.RemoteVocabSnapshot fails { marrow.types.MarrowError } {
+let parsed = try { std.json.decode<FsVocabList>(body)? } catch { e =>
+fail marrow.types.MarrowError.Serialization { message: "Invalid Firestore vocab JSON: $e" }
+}
+let entries: Vec<marrow.types.VocabEntry> = []
+let max_seq: i64 = 0
+for d in parsed.documents {
+let seq = std.num.parse_i64(d.fields.seq.integerValue) ?? 0
+if seq > max_seq { max_seq = seq }
+entries.push(marrow.types.VocabEntry {
+word: d.fields.word.stringValue.clone(),
+code: d.fields.code.stringValue.clone(),
+seq,
+is_canonical: 1,
+})
+}
+marrow.types.RemoteVocabSnapshot { entries, epoch: max_seq }
+}
+
+priv fn parse_firestore_memory_list(body: str) -> Vec<marrow.types.MemoryRecord> fails { marrow.types.MarrowError } {
+let parsed = try { std.json.decode<FsMemoryList>(body)? } catch { e =>
+fail marrow.types.MarrowError.Serialization { message: "Invalid Firestore memory JSON: $e" }
+}
+let out: Vec<marrow.types.MemoryRecord> = []
+for d in parsed.documents {
+out.push(marrow.types.MemoryRecord {
+id: d.fields.id.stringValue.clone(),
+r#namespace: d.fields.r#namespace.stringValue.clone(),
+tags: d.fields.tags.stringValue.clone(),
+encoded: d.fields.encoded.stringValue.clone(),
+raw_bytes: std.num.parse_i64(d.fields.raw_bytes.integerValue) ?? 0,
+encoded_bytes: std.num.parse_i64(d.fields.encoded_bytes.integerValue) ?? 0,
+vocab_epoch: std.num.parse_i64(d.fields.vocab_epoch.integerValue) ?? 0,
+updated_at: std.num.parse_i64(d.fields.updated_at.integerValue) ?? 0,
+synced: 1,
+})
+}
+out
+}
+
+priv fn parse_firestore_vault_list(body: str) -> Vec<marrow.types.VaultEntry> fails { marrow.types.MarrowError } {
+let parsed = try { std.json.decode<FsVaultList>(body)? } catch { e =>
+fail marrow.types.MarrowError.Serialization { message: "Invalid Firestore vault JSON: $e" }
+}
+let out: Vec<marrow.types.VaultEntry> = []
+for d in parsed.documents {
+out.push(marrow.types.VaultEntry {
+id: d.fields.id.stringValue.clone(),
+kind: d.fields.kind.stringValue.clone(),
+value: d.fields.value.stringValue.clone(),
+created_at: std.num.parse_i64(d.fields.created_at.integerValue) ?? 0,
+})
+}
+out
+}

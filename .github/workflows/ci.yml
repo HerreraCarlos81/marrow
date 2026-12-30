@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check-and-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Blood toolchain
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Lock dependencies & check
+        run: |
+          blood --version
+          blood pkg lock
+          blood check
+
+      - name: Run tests
+        run: blood test
+
+      - name: Build release binary
+        run: blood build --release
+
+      - name: Smoke test
+        run: |
+          export MARROW_DIR="$(mktemp -d)"
+          ./marrow save "The agent prefers Blood for fast memory" --ns test
+          ./marrow search "blood memory"
+          ./marrow stats

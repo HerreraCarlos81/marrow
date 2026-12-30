@@ -1,0 +1,503 @@
+namespace marrow.store
+
+/// Service boundary for memory.db (Base62 vocabulary + encoded memories + sync metadata).
+/// By keeping this a Blood service, tests can run in memory without touching disk.
+pub service MemoryStore {
+fn init() fails { marrow.types.MarrowError }
+fn load_vocab() -> marrow.types.VocabIndex fails { marrow.types.MarrowError }
+fn list_vocab() -> Vec<marrow.types.VocabEntry> fails { marrow.types.MarrowError }
+fn save_memory(
+record: marrow.types.MemoryRecord,
+new_vocab: Vec<marrow.types.VocabEntry>,
+) fails { marrow.types.MarrowError }
+fn upsert_remote_memory(record: marrow.types.MemoryRecord) fails { marrow.types.MarrowError }
+fn mark_memories_synced(ids: Vec<str>) fails { marrow.types.MarrowError }
+fn get_memory(id: str) -> Option<marrow.types.MemoryRecord> fails { marrow.types.MarrowError }
+fn list_memories(ns: Option<str>, limit: i64) -> Vec<marrow.types.MemoryRecord> fails { marrow.types.MarrowError }
+fn list_unsynced_memories() -> Vec<marrow.types.MemoryRecord> fails { marrow.types.MarrowError }
+fn delete_memory(id: str) -> bool fails { marrow.types.MarrowError }
+fn get_vocab_epoch() -> i64 fails { marrow.types.MarrowError }
+fn get_stats(vault_count: i64) -> marrow.types.MemoryStats fails { marrow.types.MarrowError }
+
+/// Atomically replaces the local vocabulary with the canonical Firebase vocabulary
+/// and re-encodes ALL local memories using remap (local_code -> canonical_code).
+/// Returns the number of local memories whose encoded payload was rewritten.
+fn reencode_all(
+canonical_vocab: Vec<marrow.types.VocabEntry>,
+remap: Map<str, str>,
+new_epoch: i64,
+) -> i64 fails { marrow.types.MarrowError }
+}
+
+/// Separate service boundary for vault.db (emails, API keys, URLs, secrets, complex data).
+/// Physically separated from memory.db so backups or syncs of memories never expose secrets.
+pub service VaultStore {
+fn init() fails { marrow.types.MarrowError }
+fn put_entries(entries: Vec<marrow.types.VaultEntry>) fails { marrow.types.MarrowError }
+fn get_entry(id: str) -> Option<marrow.types.VaultEntry> fails { marrow.types.MarrowError }
+fn list_entries() -> Vec<marrow.types.VaultEntry> fails { marrow.types.MarrowError }
+fn count() -> i64 fails { marrow.types.MarrowError }
+}
+
+const MEMORY_SCHEMA: str = r#"
+CREATE TABLE IF NOT EXISTS vocab (
+code TEXT PRIMARY KEY,
+word TEXT UNIQUE NOT NULL,
+seq INTEGER UNIQUE NOT NULL,
+is_canonical INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_vocab_word ON vocab(word);
+
+CREATE TABLE IF NOT EXISTS memories (
+id TEXT PRIMARY KEY,
+namespace TEXT NOT NULL,
+tags TEXT NOT NULL,
+encoded TEXT NOT NULL,
+raw_bytes INTEGER NOT NULL,
+encoded_bytes INTEGER NOT NULL,
+vocab_epoch INTEGER NOT NULL DEFAULT 0,
+updated_at INTEGER NOT NULL,
+synced INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_memories_ns ON memories(namespace);
+CREATE INDEX IF NOT EXISTS idx_memories_synced ON memories(synced);
+
+CREATE TABLE IF NOT EXISTS meta (
+key TEXT PRIMARY KEY,
+value TEXT NOT NULL
+);
+INSERT OR IGNORE INTO meta(key, value) VALUES('vocab_epoch', '0');
+"#
+
+const VAULT_SCHEMA: str = r#"
+CREATE TABLE IF NOT EXISTS vault_entries (
+id TEXT PRIMARY KEY,
+kind TEXT NOT NULL,
+value TEXT NOT NULL,
+created_at INTEGER NOT NULL
+);
+"#
+
+@derive(sql.Row)
+priv struct CountRow { pub c: i64 }
+
+@derive(sql.Row)
+priv struct MetaRow { pub value: str }
+
+@derive(sql.Row)
+priv struct ByteSumRow { pub raw_sum: i64, pub enc_sum: i64 }
+
+priv fn map_sql_err(e: sql.Error) -> marrow.types.MarrowError {
+marrow.types.MarrowError.Storage { message: "$e" }
+}
+
+// ---------------------------------------------------------------------------
+// SQLite-backed layer for memory.db
+// ---------------------------------------------------------------------------
+// Known signature pattern: sql.sqlite.Open { path } (or sql.sqlite.open(path)).
+
+pub layer MemoryStore.Sqlite(path: str): MemoryStore needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Random } {
+fn init() fails { marrow.types.MarrowError } {
+try { provide { sql.sqlite.Open(path.clone(), .{}) } {
+sql.exec_script(MEMORY_SCHEMA)?
+} } catch { e => fail map_sql_err(e) }
+}
+
+fn load_vocab() -> marrow.types.VocabIndex fails { marrow.types.MarrowError } {
+let entries = try { provide { sql.sqlite.Open(path.clone(), .{}) } {
+sql"SELECT code, word, seq, is_canonical FROM vocab ORDER BY seq ASC"
+.query_as<marrow.types.VocabEntry>()?
+} } catch { e => fail map_sql_err(e) }
+marrow.types.VocabIndex.from_entries(entries)
+}
+
+fn list_vocab() -> Vec<marrow.types.VocabEntry> fails { marrow.types.MarrowError } {
+try { provide { sql.sqlite.Open(path.clone(), .{}) } {
+sql"SELECT code, word, seq, is_canonical FROM vocab ORDER BY seq ASC"
+.query_as<marrow.types.VocabEntry>()?
+} } catch { e => fail map_sql_err(e) }
+}
+
+fn save_memory(
+record: marrow.types.MemoryRecord,
+new_vocab: Vec<marrow.types.VocabEntry>,
+) fails { marrow.types.MarrowError } {
+try { provide { sql.sqlite.Open(path.clone(), .{}) } {
+let tx_id = try { sql.Db.begin(sql.TxMode.Immediate)? } catch { e => fail map_sql_err(e) }
+try {
+provide { sql.InTx(tx_id) } {
+for v in new_vocab {
+let code = v.code
+let word = v.word
+let seq = v.seq
+let is_can = v.is_canonical
+let _ = sql"INSERT OR IGNORE INTO vocab(code, word, seq, is_canonical) VALUES($code, $word, $seq, $is_can)".exec()?
+}
+let id = record.id
+let ns = record.r#namespace
+let tags = record.tags
+let encoded = record.encoded
+let raw_b = record.raw_bytes
+let enc_b = record.encoded_bytes
+let epoch = record.vocab_epoch
+let ts = record.updated_at
+let synced = record.synced
+let _ = sql"INSERT OR REPLACE INTO memories(id, namespace, tags, encoded, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced) VALUES($id, $ns, $tags, $encoded, $raw_b, $enc_b, $epoch, $ts, $synced)".exec()?
+}
+sql.Db.commit(tx_id)?
+} catch { e => {
+let _ = try { sql.Db.rollback(tx_id)? } catch { e => () }
+fail map_sql_err(e)
+} }
+} } catch {
+sql.Error.Connection | sql.Error.Busy | sql.Error.Timeout | sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation | sql.Error.Constraint | sql.Error.Syntax { .. } | sql.Error.NotFound | sql.Error.Decode | sql.Error.Transaction | sql.Error.MigrationMismatch { .. } | sql.Error.Usage | sql.Error.Internal => fail marrow.types.MarrowError.Storage { message: "db open failed" },
+e => fail e,
+}
+}
+
+fn upsert_remote_memory(record: marrow.types.MemoryRecord) fails { marrow.types.MarrowError } {
+try { provide { sql.sqlite.Open(path.clone(), .{}) } {
+let id = record.id
+let ns = record.r#namespace
+let tags = record.tags
+let encoded = record.encoded
+let raw_b = record.raw_bytes
+let enc_b = record.encoded_bytes
+let epoch = record.vocab_epoch
+let ts = record.updated_at
+let _ = sql"INSERT INTO memories(id, namespace, tags, encoded, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced) VALUES($id, $ns, $tags, $encoded, $raw_b, $enc_b, $epoch, $ts, 1) ON CONFLICT(id) DO UPDATE SET namespace=excluded.namespace, tags=excluded.tags, encoded=excluded.encoded, raw_bytes=excluded.raw_bytes, encoded_bytes=excluded.encoded_bytes, vocab_epoch=excluded.vocab_epoch, updated_at=excluded.updated_at, synced=1 WHERE excluded.updated_at >= memories.updated_at".exec()?
+} } catch { e => fail map_sql_err(e) }
+}
+
+fn mark_memories_synced(ids: Vec<str>) fails { marrow.types.MarrowError } {
+try { provide { sql.sqlite.Open(path.clone(), .{}) } {
+let tx_id = try { sql.Db.begin(sql.TxMode.Immediate)? } catch { e => fail map_sql_err(e) }
+try {
+provide { sql.InTx(tx_id) } {
+for id in ids {
+let _ = sql"UPDATE memories SET synced = 1 WHERE id = $id".exec()?
+}
+}
+sql.Db.commit(tx_id)?
+} catch { e => {
+let _ = try { sql.Db.rollback(tx_id)? } catch { e => () }
+fail map_sql_err(e)
+} }
+} } catch {
+sql.Error.Connection | sql.Error.Busy | sql.Error.Timeout | sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation | sql.Error.Constraint | sql.Error.Syntax { .. } | sql.Error.NotFound | sql.Error.Decode | sql.Error.Transaction | sql.Error.MigrationMismatch { .. } | sql.Error.Usage | sql.Error.Internal => fail marrow.types.MarrowError.Storage { message: "db open failed" },
+e => fail e,
+}
+}
+
+fn get_memory(id: str) -> Option<marrow.types.MemoryRecord> fails { marrow.types.MarrowError } {
+try { provide { sql.sqlite.Open(path.clone(), .{}) } {
+let rows = sql"SELECT id, namespace, tags, encoded, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced FROM memories WHERE id = $id LIMIT 1"
+.query_as<marrow.types.MemoryRecord>()?
+if rows.len() == 0 { .None } else { .Some(rows[0].clone()) }
+} } catch { e => fail map_sql_err(e) }
+}
+
+fn list_memories(ns: Option<str>, limit: i64) -> Vec<marrow.types.MemoryRecord> fails { marrow.types.MarrowError } {
+try { provide { sql.sqlite.Open(path.clone(), .{}) } {
+match ns {
+.Some(ns_filter) =>
+sql"SELECT id, namespace, tags, encoded, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced FROM memories WHERE namespace = $ns_filter ORDER BY updated_at DESC, rowid DESC LIMIT $limit"
+.query_as<marrow.types.MemoryRecord>()?
+.None =>
+sql"SELECT id, namespace, tags, encoded, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced FROM memories ORDER BY updated_at DESC, rowid DESC LIMIT $limit"
+.query_as<marrow.types.MemoryRecord>()?
+}
+} } catch { e => fail map_sql_err(e) }
+}
+
+fn list_unsynced_memories() -> Vec<marrow.types.MemoryRecord> fails { marrow.types.MarrowError } {
+try { provide { sql.sqlite.Open(path.clone(), .{}) } {
+sql"SELECT id, namespace, tags, encoded, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced FROM memories WHERE synced = 0 ORDER BY updated_at ASC"
+.query_as<marrow.types.MemoryRecord>()?
+} } catch { e => fail map_sql_err(e) }
+}
+
+fn delete_memory(id: str) -> bool fails { marrow.types.MarrowError } {
+try { provide { sql.sqlite.Open(path.clone(), .{}) } {
+let existing = sql"SELECT COUNT(*) AS c FROM memories WHERE id = $id".query_as<CountRow>()?
+if existing.len() == 0 || existing[0].c == 0 {
+return false
+}
+let _ = sql"DELETE FROM memories WHERE id = $id".exec()?
+true
+} } catch { e => fail map_sql_err(e) }
+}
+
+fn get_vocab_epoch() -> i64 fails { marrow.types.MarrowError } {
+try { provide { sql.sqlite.Open(path.clone(), .{}) } {
+let rows = sql"SELECT value FROM meta WHERE key = 'vocab_epoch' LIMIT 1".query_as<MetaRow>()?
+if rows.len() == 0 { 0 } else { std.num.parse_i64(rows[0].value) ?? 0 }
+} } catch { e => fail map_sql_err(e) }
+}
+
+fn get_stats(vault_count: i64) -> marrow.types.MemoryStats fails { marrow.types.MarrowError } {
+try { provide { sql.sqlite.Open(path.clone(), .{}) } {
+let mc = sql"SELECT COUNT() AS c FROM memories".query_as<CountRow>()?[0].c
+let vc = sql"SELECT COUNT() AS c FROM vocab".query_as<CountRow>()?[0].c
+let uc = sql"SELECT COUNT() AS c FROM memories WHERE synced = 0".query_as<CountRow>()?[0].c
+let uncan = sql"SELECT COUNT() AS c FROM vocab WHERE is_canonical = 0".query_as<CountRow>()?[0].c
+let sums = sql"SELECT COALESCE(SUM(raw_bytes), 0) AS raw_sum, COALESCE(SUM(encoded_bytes), 0) AS enc_sum FROM memories".query_as<ByteSumRow>()?[0]
+let epoch_rows = sql"SELECT value FROM meta WHERE key = 'vocab_epoch' LIMIT 1".query_as<MetaRow>()?
+let epoch = if epoch_rows.len() == 0 { 0 } else { std.num.parse_i64(epoch_rows[0].value) ?? 0 }
+
+let saved_pct: i64 = if sums.raw_sum > 0 && sums.raw_sum >= sums.enc_sum {
+((sums.raw_sum - sums.enc_sum) * 100) / sums.raw_sum
+} else {
+0
+}
+
+marrow.types.MemoryStats {
+memory_count: mc,
+vocab_size: vc,
+vault_count,
+total_raw_bytes: sums.raw_sum,
+total_encoded_bytes: sums.enc_sum,
+saved_percent: saved_pct,
+vocab_epoch: epoch,
+unsynced_count: uc,
+uncanonical_vocab_count: uncan,
+}
+} } catch { e => fail map_sql_err(e) }
+}
+
+fn reencode_all(
+canonical_vocab: Vec<marrow.types.VocabEntry>,
+remap: Map<str, str>,
+new_epoch: i64,
+) -> i64 fails { marrow.types.MarrowError } {
+try { provide { sql.sqlite.Open(path.clone(), .{}) } {
+let tx_id = try { sql.Db.begin(sql.TxMode.Immediate)? } catch { e => fail map_sql_err(e) }
+try {
+let rewritten = provide { sql.InTx(tx_id) } {
+
+// 1. Replace the local vocab table with the canonical Firebase dictionary.
+//    All rows are inserted with is_canonical = 1.
+sql.exec_script("DELETE FROM vocab")?
+for v in canonical_vocab {
+let code = v.code
+let word = v.word
+let seq = v.seq
+let _ = sql"INSERT INTO vocab(code, word, seq, is_canonical) VALUES($code, $word, $seq, 1)".exec()?
+}
+
+// 2. Rewrite every local memory whose payload changes under remap.
+let all_memories = sql"SELECT id, namespace, tags, encoded, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced FROM memories"
+.query_as<marrow.types.MemoryRecord>()?
+let rewritten: i64 = 0
+for m in all_memories {
+let updated_encoded = marrow.codec.reencode(m.encoded.clone(), remap.clone())
+let new_len = updated_encoded.len().to_i64()
+if updated_encoded != m.encoded {
+rewritten = rewritten + 1
+}
+let id = m.id
+let _ = sql"UPDATE memories SET encoded = $updated_encoded, encoded_bytes = $new_len, vocab_epoch = $new_epoch WHERE id = $id".exec()?
+}
+
+// 3. Advance the canonical vocabulary epoch.
+let epoch_str = "$new_epoch"
+let _ = sql"INSERT OR REPLACE INTO meta(key, value) VALUES('vocab_epoch', $epoch_str)".exec()?
+rewritten
+}
+sql.Db.commit(tx_id)?
+rewritten
+} catch { e => {
+let _ = try { sql.Db.rollback(tx_id)? } catch { e => () }
+fail map_sql_err(e)
+} }
+} } catch {
+sql.Error.Connection | sql.Error.Busy | sql.Error.Timeout | sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation | sql.Error.Constraint | sql.Error.Syntax { .. } | sql.Error.NotFound | sql.Error.Decode | sql.Error.Transaction | sql.Error.MigrationMismatch { .. } | sql.Error.Usage | sql.Error.Internal => fail marrow.types.MarrowError.Storage { message: "db open failed" },
+e => fail e,
+}
+}
+}
+
+// ---------------------------------------------------------------------------
+// SQLite-backed layer for vault.db (physically separate file)
+// ---------------------------------------------------------------------------
+
+pub layer VaultStore.Sqlite(path: str): VaultStore needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Random } {
+fn init() fails { marrow.types.MarrowError } {
+try { provide { sql.sqlite.Open(path.clone(), .{}) } {
+sql.exec_script(VAULT_SCHEMA)?
+} } catch { e => fail map_sql_err(e) }
+}
+
+fn put_entries(entries: Vec<marrow.types.VaultEntry>) fails { marrow.types.MarrowError } {
+if entries.len() > 0 {
+try { provide { sql.sqlite.Open(path.clone(), .{}) } {
+let tx_id = try { sql.Db.begin(sql.TxMode.Immediate)? } catch { e => fail map_sql_err(e) }
+try {
+provide { sql.InTx(tx_id) } {
+for e in entries {
+let id = e.id
+let kind = e.kind
+let val = e.value
+let ts = e.created_at
+let _ = sql"INSERT OR IGNORE INTO vault_entries(id, kind, value, created_at) VALUES($id, $kind, $val, $ts)".exec()?
+}
+}
+sql.Db.commit(tx_id)?
+} catch { e => {
+let _ = try { sql.Db.rollback(tx_id)? } catch { e => () }
+fail map_sql_err(e)
+} }
+} } catch {
+sql.Error.Connection | sql.Error.Busy | sql.Error.Timeout | sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation | sql.Error.Constraint | sql.Error.Syntax { .. } | sql.Error.NotFound | sql.Error.Decode | sql.Error.Transaction | sql.Error.MigrationMismatch { .. } | sql.Error.Usage | sql.Error.Internal => fail marrow.types.MarrowError.Storage { message: "vault db open failed" },
+e => fail e,
+}
+}
+}
+
+fn get_entry(id: str) -> Option<marrow.types.VaultEntry> fails { marrow.types.MarrowError } {
+try { provide { sql.sqlite.Open(path.clone(), .{}) } {
+let rows = sql"SELECT id, kind, value, created_at FROM vault_entries WHERE id = $id LIMIT 1"
+.query_as<marrow.types.VaultEntry>()?
+if rows.len() == 0 { .None } else { .Some(rows[0].clone()) }
+} } catch { e => fail map_sql_err(e) }
+}
+
+fn list_entries() -> Vec<marrow.types.VaultEntry> fails { marrow.types.MarrowError } {
+try { provide { sql.sqlite.Open(path.clone(), .{}) } {
+sql"SELECT id, kind, value, created_at FROM vault_entries ORDER BY created_at ASC"
+.query_as<marrow.types.VaultEntry>()?
+} } catch { e => fail map_sql_err(e) }
+}
+
+fn count() -> i64 fails { marrow.types.MarrowError } {
+try { provide { sql.sqlite.Open(path.clone(), .{}) } {
+sql"SELECT COUNT(*) AS c FROM vault_entries".query_as<CountRow>()?[0].c
+} } catch { e => fail map_sql_err(e) }
+}
+}
+
+// ---------------------------------------------------------------------------
+// High-level operations shared by CLI, MCP, and Sync
+// ---------------------------------------------------------------------------
+
+/// Saves a raw memory string across memory.db and vault.db.
+pub fn save(
+content: str,
+r#namespace: str,
+tags: str,
+strip_stopwords: bool,
+id: str,
+now_ts: i64,
+) -> marrow.types.DecodedMemory needs { MemoryStore, VaultStore } fails { marrow.types.MarrowError } {
+if !marrow.types.is_valid_namespace(r#namespace.clone()) {
+fail marrow.types.MarrowError.InvalidNamespace { input: r#namespace.clone() }
+}
+
+let vocab = MemoryStore.load_vocab()?
+let epoch = MemoryStore.get_vocab_epoch()?
+let out = marrow.codec.encode(content.clone(), mut vocab, strip_stopwords, false, now_ts)
+
+// Always write vault entries first so memory.db never holds a dangling {{v:...}} ref.
+VaultStore.put_entries(out.vault_entries)?
+
+let record = marrow.types.MemoryRecord {
+id: id.clone(),
+r#namespace: r#namespace.clone(),
+tags: tags.clone(),
+encoded: out.encoded.clone(),
+raw_bytes: content.len().to_i64(),
+encoded_bytes: out.encoded.len().to_i64(),
+vocab_epoch: epoch,
+updated_at: now_ts,
+synced: 0,
+}
+MemoryStore.save_memory(record, out.new_vocab)?
+
+marrow.types.DecodedMemory {
+id: id.clone(),
+r#namespace: r#namespace.clone(),
+tags: tags.clone(),
+text: marrow.codec.decode(out.encoded.clone(), vocab),
+encoded: out.encoded.clone(),
+raw_bytes: content.len().to_i64(),
+encoded_bytes: out.encoded.len().to_i64(),
+vocab_epoch: epoch,
+updated_at: now_ts,
+score: 0.0,
+}
+}
+
+/// Searches memories by converting query keywords directly into Base62
+/// codes and scoring each memory by summed best weight per distinct query
+/// term: exact keywords weigh 1.0, unknown keywords expand fuzzy over the
+/// vocabulary at lower weight (codec.query_terms). There is no candidate
+/// cap: every memory (in the namespace, if given) is scored. Results are
+/// ranked by score descending, ties broken by recency (updated_at desc,
+/// then insertion order); score 0 is excluded and `limit` cuts only after
+/// ranking. A query whose terms are all stopwords or have no exact/fuzzy
+/// candidate returns empty.
+pub fn search(
+query: str,
+ns: Option<str>,
+limit: i64,
+) -> Vec<marrow.types.DecodedMemory> needs { MemoryStore } fails { marrow.types.MarrowError } {
+let vocab = MemoryStore.load_vocab()?
+let terms = marrow.codec.query_terms(query, vocab.clone())
+if terms.len() == 0 || limit <= 0 {
+return []
+}
+
+// No silent cap: list_memories with an unbounded limit returns every
+// candidate, already ordered most-recent-first for the tie-break below.
+let candidates = MemoryStore.list_memories(ns, 9223372036854775807)?
+
+// Score first, decode later: only the `limit` winners pay decode cost.
+let scored: Vec<marrow.types.MemoryRecord> = []
+let scores: Vec<f64> = []
+for m in candidates {
+let score = marrow.codec.weighted_match_score(m.encoded.clone(), terms.clone())
+if score > 0.0 {
+scored.push(m.clone())
+scores.push(score)
+}
+}
+
+// Repeatedly take the best remaining score. Candidates arrive
+// recency-ordered and a strict > keeps the earliest on ties, so equal
+// scores stay most-recent-first without a sort.
+let results: Vec<marrow.types.DecodedMemory> = []
+let used: Vec<bool> = []
+let u: u64 = 0
+while u < scored.len() {
+used.push(false)
+u = u + 1
+}
+while results.len().to_i64() < limit && results.len() < scored.len() {
+let best_idx: u64 = 0
+let best_score: f64 = -1.0
+let idx: u64 = 0
+while idx < scored.len() {
+if !used[idx] && scores[idx] > best_score {
+best_score = scores[idx]
+best_idx = idx
+}
+idx = idx + 1
+}
+used[best_idx] = true
+let m = scored[best_idx].clone()
+results.push(marrow.types.DecodedMemory {
+id: m.id.clone(),
+r#namespace: m.r#namespace.clone(),
+tags: m.tags.clone(),
+text: marrow.codec.decode(m.encoded.clone(), vocab.clone()),
+encoded: m.encoded.clone(),
+raw_bytes: m.raw_bytes,
+encoded_bytes: m.encoded_bytes,
+vocab_epoch: m.vocab_epoch,
+updated_at: m.updated_at,
+score: best_score,
+})
+}
+
+results
+}

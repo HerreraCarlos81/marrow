@@ -1,0 +1,126 @@
+namespace marrow.base62
+
+/// Base62 alphabet (0-9, a-z, A-Z) — 62 URL-safe, JSON-safe, ASCII characters.
+///
+/// Capacity (amplitude) of Base62 codes:
+///   - 1 char :          62 words   (0 .. Z)
+///   - 2 chars:       3,844 words   (10 .. ZZ)
+///   - 3 chars:     238,328 words   (100 .. ZZZ)
+///   - 4 chars:  14,776,336 words   (1000 .. ZZZZ)
+///   - 5 chars: 916,132,832 words
+///
+/// In practice, an entire multi-project developer/agent vocabulary fits comfortably
+/// in 1 to 3 characters per word.
+const ALPHABET: str = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+const BASE: u64 = 62
+
+/// Converts a single Base62 digit value (0..61) to its ASCII byte.
+priv fn digit_to_byte(d: u64) -> u8 {
+if d < 10 {
+(48 + d).to_u8() // '0'..'9'
+} else if d < 36 {
+(97 + (d - 10)).to_u8() // 'a'..'z'
+} else {
+(65 + (d - 36)).to_u8() // 'A'..'Z'
+}
+}
+
+/// Converts an ASCII byte to its Base62 digit value (0..61), or .None if invalid.
+priv fn byte_to_digit(b: u8) -> Option<u64> {
+if b >= 48 && b <= 57 {
+.Some((b - 48).to_u64())
+} else if b >= 97 && b <= 122 {
+.Some((b - 97 + 10).to_u64())
+} else if b >= 65 && b <= 90 {
+.Some((b - 65 + 36).to_u64())
+} else {
+.None
+}
+}
+
+/// Encodes a non-negative integer sequence ID into the shortest canonical Base62 string.
+/// 0 -> "0", 9 -> "9", 10 -> "a", 35 -> "z", 36 -> "A", 61 -> "Z", 62 -> "10".
+pub fn encode_u64(n: u64) -> str {
+if n == 0 {
+return "0"
+}
+
+let digits: Vec<u8> = []
+let value = n
+while value > 0 {
+let rem = value % BASE
+digits.push(digit_to_byte(rem))
+value = value / BASE
+}
+
+// Reverse the collected digits into big-endian Base62 order.
+let out_bytes: Vec<u8> = []
+let i = digits.len()
+while i > 0 {
+i = i - 1
+out_bytes.push(digits[i])
+}
+
+std.text.from_utf8_lossy(out_bytes)
+}
+
+/// Decodes a canonical Base62 string back into its u64 sequence ID.
+/// Rejects empty strings, non-Base62 characters, and non-canonical leading zeros (e.g. "00").
+pub fn decode_u64(s: str) -> u64 fails { marrow.types.MarrowError } {
+if s.len() == 0 {
+fail marrow.types.MarrowError.InvalidBase62 { input: s.clone() }
+}
+
+let bytes = std.bytes.of_str(s)
+if bytes.len() > 1 && bytes[0] == 48 {
+fail marrow.types.MarrowError.InvalidBase62 { input: s.clone() }
+}
+
+let acc: u64 = 0
+for b in bytes {
+match byte_to_digit(b) {
+.Some(d) => {
+acc = acc * BASE + d
+}
+.None => {
+fail marrow.types.MarrowError.InvalidBase62 { input: s.clone() }
+}
+}
+}
+acc
+}
+
+/// Returns true if s is a valid canonical Base62 token.
+pub fn is_valid(s: str) -> bool {
+try {
+let _ = decode_u64(s)?
+true
+} catch {
+e => false
+}
+}
+
+test "base62 known boundary values" {
+assert encode_u64(0) == "0"
+assert encode_u64(9) == "9"
+assert encode_u64(10) == "a"
+assert encode_u64(35) == "z"
+assert encode_u64(36) == "A"
+assert encode_u64(61) == "Z"
+assert encode_u64(62) == "10"
+assert encode_u64(3843) == "ZZ"
+assert encode_u64(3844) == "100"
+assert decode_u64("ZZ")? == 3843
+assert !is_valid("")
+assert !is_valid("00")
+assert !is_valid("a-b")
+}
+
+test "base62 round-trip property" (seed: u64, mut random: std.Tape) {
+let _ = seed
+let n = random.pick(10_000_000)
+let encoded = encode_u64(n)
+assert encoded.len() >= 1
+assert encoded.len() <= 5
+assert decode_u64(encoded)? == n
+}

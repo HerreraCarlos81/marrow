@@ -1,0 +1,246 @@
+namespace marrow.mcp
+
+/// Lightweight Model Context Protocol (MCP) server over newline-delimited JSON-RPC 2.0
+/// on stdin/stdout.
+///
+/// Works out of the box with Claude Code, OpenCode, Cursor, Codex, Windsurf, and any
+/// MCP-compatible agent harness.
+///
+/// Exposed tools:
+///   - memory_save   : strip stopwords, isolate secrets, encode to Base62, save.
+///   - memory_search : search encoded memories directly via Base62 codes (redacted).
+///   - memory_list   : list recent memories (redacted).
+///   - memory_delete : delete a memory by ID.
+///   - memory_stats  : inspect compression ratio, vocabulary size, and sync state.
+///   - vault_reveal  : explicitly reveal a {{v:<id>}} secret (blockable by harness!).
+///   - memory_sync   : converge with Firebase and re-encode local memories canonically.
+const PROTOCOL_VERSION: str = "2024-11-05"
+const SERVER_NAME: str = "marrow"
+const SERVER_VERSION: str = "0.1.0"
+
+@derive(std.Json)
+priv struct RpcRequest {
+pub jsonrpc: str = "2.0",
+pub id: Option<std.json.Value> = .None,
+pub method: str = "",
+pub params: Option<std.json.Value> = .None,
+}
+
+/// Runs the blocking stdio MCP server loop until EOF.
+/// IMPORTANT: Never write logs to stdout in MCP mode — stdout is strictly JSON-RPC.
+pub fn serve_stdio()
+needs {
+std.sys.Stdio,
+std.sys.Clock,
+marrow.store.MemoryStore,
+marrow.store.VaultStore,
+marrow.sync.RemoteSync,
+}
+fails { std.sys.IoError, std.Malformed, std.io.TooLong }
+{
+std.sys.Stdio.eprintln("marrow MCP server listening on stdio (protocol ${PROTOCOL_VERSION})")
+
+let reader = std.io.StdinLineReader.new(.{})
+while reader.next_line()? is .Some(line) {
+let trimmed = line.trim()
+if trimmed.len() == 0 {
+continue
+}
+match handle_message(trimmed) {
+.Some(reply) => {
+std.sys.Stdio.write_out("${reply}\n")?
+}
+.None => () // JSON-RPC notifications have no response.
+}
+}
+}
+
+priv fn handle_message(raw: str) -> Option<str>
+needs {
+std.sys.Clock,
+marrow.store.MemoryStore,
+marrow.store.VaultStore,
+marrow.sync.RemoteSync,
+}
+{
+let req = try { std.json.decode<RpcRequest>(raw)? } catch { e =>
+return .Some(rpc_error("null", -32700, "Parse error"))
+}
+
+let id_json = match req.id {
+.Some(v) => std.json.encode(v)
+.None => return .None // Notification
+}
+
+match req.method {
+"initialize" => {
+let result = "{\"protocolVersion\":\"${PROTOCOL_VERSION}\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"${SERVER_NAME}\",\"version\":\"${SERVER_VERSION}\"}}"
+.Some(rpc_ok(id_json, result))
+}
+"ping" => .Some(rpc_ok(id_json, "{}"))
+"tools/list" => .Some(rpc_ok(id_json, tools_manifest_json()))
+"tools/call" => {
+let result = dispatch_tool_call(req.params)
+.Some(rpc_ok(id_json, result))
+}
+_ => .Some(rpc_error(id_json, -32601, "Method not found: ${req.method}"))
+}
+}
+
+priv fn arg_str(v: std.json.Value, key: str) -> Option<str> {
+match v.get_view(key) {
+.Some(x) => x.as_str()
+.None => .None
+}
+}
+
+priv fn arg_bool(v: std.json.Value, key: str) -> Option<bool> {
+match v.get_view(key) {
+.Some(x) => x.as_bool()
+.None => .None
+}
+}
+
+priv fn arg_i64(v: std.json.Value, key: str) -> Option<i64> {
+match v.get_view(key) {
+.Some(x) => x.as_i64()
+.None => .None
+}
+}
+
+priv fn arg_obj(v: std.json.Value, key: str) -> std.json.Value {
+match v.get_view(key) {
+.Some(x) => std.json.Value.parse(x.encode()) ?? v
+.None => std.json.Value.parse("{}") ?? std.json.Value.parse("null") ?? v
+}
+}
+
+priv fn dispatch_tool_call(params: Option<std.json.Value>) -> str
+needs {
+std.sys.Clock,
+marrow.store.MemoryStore,
+marrow.store.VaultStore,
+marrow.sync.RemoteSync,
+}
+{
+let p = match params {
+.Some(v) => v
+.None => return tool_text_error("Missing params")
+}
+
+let name = arg_str(p.clone(), "name") ?? ""
+let args = arg_obj(p.clone(), "arguments")
+
+try {
+match name {
+"memory_save" => {
+let content = arg_str(args.clone(), "content") ?? ""
+if content.len() == 0 {
+return tool_text_error("Missing required argument: content")
+}
+let ns = arg_str(args.clone(), "namespace") ?? "default"
+let tags = arg_str(args.clone(), "tags") ?? ""
+let strip = arg_bool(args.clone(), "strip_stopwords") ?? true
+let now = std.sys.Clock.wall().ns / 1000000
+let id = "m_${marrow.base62.encode_u64(now.to_u64())}"
+let saved = marrow.store.save(content, ns, tags, strip, id, now)?
+tool_text_ok(std.json.encode(saved))
+}
+"memory_search" => {
+let query = arg_str(args.clone(), "query") ?? ""
+let ns = arg_str(args.clone(), "namespace")
+let limit = arg_i64(args.clone(), "limit") ?? 10
+let found = marrow.store.search(query, ns, limit)?
+tool_text_ok(std.json.encode(found))
+}
+"memory_list" => {
+let ns = arg_str(args.clone(), "namespace")
+let limit = arg_i64(args.clone(), "limit") ?? 20
+let vocab = marrow.store.MemoryStore.load_vocab()?
+let rows = marrow.store.MemoryStore.list_memories(ns, limit)?
+let out: Vec<marrow.types.DecodedMemory> = []
+for m in rows {
+out.push(marrow.types.DecodedMemory {
+id: m.id.clone(),
+r#namespace: m.r#namespace.clone(),
+tags: m.tags.clone(),
+text: marrow.codec.decode(m.encoded.clone(), vocab.clone()),
+encoded: m.encoded.clone(),
+raw_bytes: m.raw_bytes,
+encoded_bytes: m.encoded_bytes,
+vocab_epoch: m.vocab_epoch,
+updated_at: m.updated_at,
+score: 0.0,
+})
+}
+tool_text_ok(std.json.encode(out))
+}
+"memory_delete" => {
+let id = arg_str(args.clone(), "id") ?? ""
+let deleted = marrow.store.MemoryStore.delete_memory(id.clone())?
+tool_text_ok("{\"id\":\"${id}\",\"deleted\":${deleted}}")
+}
+"memory_stats" => {
+let vc = marrow.store.VaultStore.count()?
+let stats = marrow.store.MemoryStore.get_stats(vc)?
+tool_text_ok(std.json.encode(stats))
+}
+"vault_reveal" => {
+let raw_ref = arg_str(args.clone(), "ref_id") ?? ""
+// Accept both "k_123" and "{{v:k_123}}".
+let clean1 = raw_ref.strip_prefix("{{v:") ?? raw_ref.clone()
+let clean = clean1.strip_suffix("}}") ?? clean1.clone()
+match marrow.store.VaultStore.get_entry(clean.clone())? {
+.Some(entry) => tool_text_ok(std.json.encode(entry))
+.None => tool_text_error("Vault entry not found: ${clean}")
+}
+}
+"memory_sync" => {
+let sync_vault = arg_bool(args.clone(), "sync_vault") ?? false
+let report = marrow.sync.reconcile_and_sync(sync_vault)?
+tool_text_ok(std.json.encode(report))
+}
+_ => tool_text_error("Unknown tool: ${name}")
+}
+} catch { e =>
+tool_text_error("$e")
+}
+}
+
+priv fn rpc_ok(id_json: str, result_json: str) -> str {
+"{\"jsonrpc\":\"2.0\",\"id\":${id_json},\"result\":${result_json}}"
+}
+
+priv fn rpc_error(id_json: str, code: i64, msg: str) -> str {
+let esc = escape_str(msg)
+"{\"jsonrpc\":\"2.0\",\"id\":${id_json},\"error\":{\"code\":${code},\"message\":\"${esc}\"}}"
+}
+
+priv fn tool_text_ok(payload: str) -> str {
+let esc = escape_str(payload)
+"{\"content\":[{\"type\":\"text\",\"text\":\"${esc}\"}],\"isError\":false}"
+}
+
+priv fn tool_text_error(msg: str) -> str {
+let esc = escape_str(msg)
+"{\"content\":[{\"type\":\"text\",\"text\":\"${esc}\"}],\"isError\":true}"
+}
+
+priv fn escape_str(s: str) -> str {
+let out = std.bytes.Bytes.new()
+for b in std.bytes.of_str(s) {
+match b {
+34 => out.push_str("\\\"")
+92 => out.push_str("\\\\")
+10 => out.push_str("\n")
+13 => out.push_str("\r")
+9 => out.push_str("\t")
+_ => out.push_byte(b)
+}
+}
+out.into_str_lossy()
+}
+
+priv fn tools_manifest_json() -> str {
+r#"{"tools":[{"name":"memory_save","description":"Compress and store a memory. Sensitive/non-convertible items (emails, API keys, URLs, UUIDs, secrets) are automatically isolated in a separate vault DB. Stopwords (EN/PT) are stripped by default and words are encoded as Base62 codes.","inputSchema":{"type":"object","properties":{"content":{"type":"string"},"namespace":{"type":"string","default":"default"},"tags":{"type":"string","default":""},"strip_stopwords":{"type":"boolean","default":true}},"required":["content"]}},{"name":"memory_search","description":"Search memories by keyword, ranked by weighted match score (exact keyword 1.0; unknown keywords expand fuzzy over the vocabulary at lower weight, so typos, prefixes and plurals still match), most recent first on ties. Accents are ignored (memoria matches memória). Vault references remain redacted as {{v:<id>}}.","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"namespace":{"type":"string"},"limit":{"type":"integer","default":10}},"required":["query"]}},{"name":"memory_list","description":"List recent memories (redacted).","inputSchema":{"type":"object","properties":{"namespace":{"type":"string"},"limit":{"type":"integer","default":20}}}},{"name":"memory_delete","description":"Delete a memory by ID.","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}},{"name":"memory_stats","description":"Return storage, compression ratio, vocabulary size, and Firebase sync epoch stats.","inputSchema":{"type":"object","properties":{}}},{"name":"vault_reveal","description":"Reveal the original value of a {{v:<id>}} placeholder stored in the separate vault DB. May be restricted by your harness.","inputSchema":{"type":"object","properties":{"ref_id":{"type":"string"}},"required":["ref_id"]}},{"name":"memory_sync","description":"Synchronize with Firebase Firestore and reformulate (re-encode) all local memories to match the user's canonical Base62 dictionary.","inputSchema":{"type":"object","properties":{"sync_vault":{"type":"boolean","default":false}}}}]}"#
+}

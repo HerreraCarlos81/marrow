@@ -1,0 +1,336 @@
+namespace marrow.classifier
+
+/// Result of extracting non-convertible / sensitive items from raw text.
+pub struct ExtractionResult {
+/// Text with every extracted token replaced by a canonical placeholder {{v:<id>}}.
+pub sanitized_text: str,
+/// Items that MUST be persisted exclusively in vault.db.
+pub entries: Vec<marrow.types.VaultEntry>,
+}
+
+/// Checks whether a token is already a vault placeholder ({{v:...}}).
+pub fn is_vault_placeholder(token: str) -> bool {
+token.starts_with("{{v:") && token.ends_with("}}") && token.len() > 6
+}
+
+/// Strips common surrounding punctuation from a whitespace-delimited token,
+/// returning (leading, core, trailing) so sentences stay cleanly tokenized.
+pub fn strip_outer_punct(token: str) -> str {
+let bytes = std.bytes.of_str(token)
+let start: u64 = 0
+let end = bytes.len()
+
+while start < end && is_trim_punct(bytes[start]) {
+start = start + 1
+}
+while end > start && is_trim_punct(bytes[end - 1]) {
+end = end - 1
+}
+
+token[start..end]
+}
+
+priv fn is_trim_punct(b: u8) -> bool {
+b == 44 // ,
+|| b == 46 // .
+|| b == 59 // ;
+|| b == 58 // :
+|| b == 33 // !
+|| b == 63 // ?
+|| b == 40 // (
+|| b == 41 // )
+|| b == 91 // [
+|| b == 93 // ]
+|| b == 34 // "
+|| b == 39 // '
+|| b == 60 // <
+|| b == 62 // >
+}
+
+priv fn is_digit(b: u8) -> bool { b >= 48 && b <= 57 }
+priv fn is_lower(b: u8) -> bool { b >= 97 && b <= 122 }
+priv fn is_upper(b: u8) -> bool { b >= 65 && b <= 90 }
+priv fn is_hex(b: u8) -> bool {
+is_digit(b) || (b >= 97 && b <= 102) || (b >= 65 && b <= 70)
+}
+
+/// Classifies a single token into a vault kind, or .None if it is an ordinary word
+/// that should be compressed into the Base62 dictionary.
+///
+/// Pure-Blood implementation (no external regex engine required) to keep the binary
+/// tiny, deterministic, and immune to catastrophic regex backtracking.
+pub fn classify_token(raw: str) -> Option<str> {
+if raw.len() == 0 || is_vault_placeholder(raw) {
+return .None
+}
+
+// 1. Inline code spans (e.g. cargo build or 0xDEADBEEF)
+if raw.starts_with("`") && raw.ends_with("`") && raw.len() >= 2 {
+return .Some("code")
+}
+
+let tok = strip_outer_punct(raw)
+if tok.len() == 0 {
+return .None
+}
+
+// 2. URLs (http/https/ws/wss/ftp/postgres/redis/mongodb)
+if tok.starts_with("http://")
+|| tok.starts_with("https://")
+|| tok.starts_with("ws://")
+|| tok.starts_with("wss://")
+|| tok.starts_with("postgres://")
+|| tok.starts_with("postgresql://")
+|| tok.starts_with("redis://")
+|| tok.starts_with("mongodb://")
+{
+return .Some("url")
+}
+
+// 3. Known API key & token prefixes
+if tok.starts_with("sk-")
+|| tok.starts_with("pk_")
+|| tok.starts_with("rk_")
+|| tok.starts_with("ghp_")
+|| tok.starts_with("gho_")
+|| tok.starts_with("github_pat_")
+|| tok.starts_with("AKIA")
+|| tok.starts_with("ASIA")
+|| tok.starts_with("AIza")
+|| tok.starts_with("xoxb-")
+|| tok.starts_with("xoxp-")
+|| tok.starts_with("npm_")
+|| tok.starts_with("hf_")
+|| tok.starts_with("Bearer ")
+{
+return .Some("api_key")
+}
+
+// 4. Key=value secret assignments (e.g. password=..., api_key=..., token=...)
+if looks_like_secret_assignment(tok) {
+return .Some("secret")
+}
+
+// 5. JWT tokens (three dot-separated segments starting with eyJ)
+if tok.starts_with("eyJ") && count_byte(tok, 46) == 2 && tok.len() >= 30 {
+return .Some("jwt")
+}
+
+// 6. Email addresses (contains '@' with at least one '.' after it)
+if looks_like_email(tok) {
+return .Some("email")
+}
+
+// 7. UUID v1-v7 (8-4-4-4-12 hex format)
+if looks_like_uuid(tok) {
+return .Some("uuid")
+}
+
+// 8. IPv4 addresses (e.g. 192.168.1.10)
+if looks_like_ipv4(tok) {
+return .Some("ipv4")
+}
+
+// 9. Long hexadecimal hashes (MD5=32, SHA1=40, SHA256=64, etc.)
+if tok.len() >= 32 && all_hex(tok) {
+return .Some("hash")
+}
+
+// 10. Long numeric identifiers (credit cards, CPF/CNPJ, phone numbers, account IDs)
+if looks_like_long_number(tok) {
+return .Some("number_id")
+}
+
+// 11. High-entropy opaque tokens (>= 20 chars mixing lower, upper, and digits)
+if looks_like_high_entropy_token(tok) {
+return .Some("token")
+}
+
+// 12. File paths (absolute Unix paths like /etc/hosts or ~/config)
+if (tok.starts_with("/") || tok.starts_with("~/")) && tok.len() >= 3 {
+return .Some("path")
+}
+
+.None
+}
+
+priv fn count_byte(s: str, target: u8) -> u64 {
+let c: u64 = 0
+for b in std.bytes.of_str(s) {
+if b == target { c = c + 1 }
+}
+c
+}
+
+priv fn all_hex(s: str) -> bool {
+for b in std.bytes.of_str(s) {
+if !is_hex(b) { return false }
+}
+s.len() > 0
+}
+
+priv fn looks_like_email(s: str) -> bool {
+let bytes = std.bytes.of_str(s)
+let at_pos: Option<u64> = .None
+let dot_after_at = false
+let i: u64 = 0
+while i < bytes.len() {
+let b = bytes[i]
+if b == 64 { // '@'
+if at_pos is .Some(_) { return false }
+at_pos = .Some(i)
+} else if b == 46 { // '.'
+if at_pos is .Some(pos) && i > pos + 1 {
+dot_after_at = true
+}
+}
+i = i + 1
+}
+match at_pos {
+.Some(pos) => pos >= 1 && dot_after_at && bytes[bytes.len() - 1] != 46
+.None => false
+}
+}
+
+priv fn looks_like_uuid(s: str) -> bool {
+if s.len() != 36 { return false }
+let bytes = std.bytes.of_str(s)
+let i: u64 = 0
+while i < 36 {
+let b = bytes[i]
+if i == 8 || i == 13 || i == 18 || i == 23 {
+if b != 45 { return false } // '-'
+} else {
+if !is_hex(b) { return false }
+}
+i = i + 1
+}
+true
+}
+
+priv fn looks_like_ipv4(s: str) -> bool {
+let bytes = std.bytes.of_str(s)
+let parts: u64 = 0
+let cur_digits: u64 = 0
+let cur_val: u64 = 0
+for b in bytes {
+if b == 46 {
+if cur_digits == 0 || cur_val > 255 { return false }
+parts = parts + 1
+cur_digits = 0
+cur_val = 0
+} else if is_digit(b) {
+cur_digits = cur_digits + 1
+if cur_digits > 3 { return false }
+cur_val = cur_val * 10 + ((b - 48).to_u64())
+} else {
+return false
+}
+}
+parts == 3 && cur_digits > 0 && cur_val <= 255
+}
+
+priv fn looks_like_long_number(s: str) -> bool {
+let digits: u64 = 0
+for b in std.bytes.of_str(s) {
+if is_digit(b) {
+digits = digits + 1
+} else if b == 45 || b == 46 || b == 47 || b == 43 {
+// Allow separators used in CPF/CNPJ/phones/cards: - . / +
+continue
+} else {
+return false
+}
+}
+digits >= 11
+}
+
+priv fn looks_like_secret_assignment(s: str) -> bool {
+let lower = std.text.ascii_lower_str(s)
+lower.starts_with("password=")
+|| lower.starts_with("passwd=")
+|| lower.starts_with("secret=")
+|| lower.starts_with("token=")
+|| lower.starts_with("api_key=")
+|| lower.starts_with("apikey=")
+|| lower.starts_with("private_key=")
+}
+
+priv fn looks_like_high_entropy_token(s: str) -> bool {
+if s.len() < 20 { return false }
+let has_lower = false
+let has_upper = false
+let has_digit = false
+for b in std.bytes.of_str(s) {
+if is_lower(b) { has_lower = true }
+else if is_upper(b) { has_upper = true }
+else if is_digit(b) { has_digit = true }
+else if b == 45 || b == 95 || b == 43 || b == 47 || b == 61 {
+// Base64 / URL-safe token separators
+continue
+} else {
+return false
+}
+}
+has_lower && has_upper && has_digit
+}
+
+/// Computes a compact, deterministic 64-bit FNV-1a fingerprint so identical secrets
+/// map to the same vault reference instead of duplicating rows in vault.db.
+priv fn fnv1a_64(s: str) -> u64 {
+let hash: u64 = 14695981039346656037
+for b in std.bytes.of_str(s) {
+hash = hash ^ (b.to_u64())
+hash = hash.wrapping_mul(1099511628211)
+}
+hash
+}
+
+/// Scans text, extracts all non-convertible items into VaultEntry records,
+/// and returns the sanitized text containing {{v:<id>}} placeholders.
+pub fn extract_vault_items(text: str, now_ts: i64) -> ExtractionResult {
+let out_tokens: Vec<str> = []
+let entries: Vec<marrow.types.VaultEntry> = []
+let seen: Map<str, bool> = Map.new()
+
+for raw in text.split_whitespace() {
+match classify_token(raw) {
+.Some(kind) => {
+let value = if kind == "code" { raw.clone() } else { strip_outer_punct(raw).clone() }
+let fp = marrow.base62.encode_u64(fnv1a_64(value.clone()))
+let prefix = kind[0..1]
+let id = "${prefix}_${fp}"
+
+if !(seen.get_cloned(id.clone()) is .Some(_)) {
+seen.insert(id.clone(), true)
+entries.push(marrow.types.VaultEntry {
+id: id.clone(),
+kind,
+value,
+created_at: now_ts,
+})
+}
+out_tokens.push("{{v:$id}}")
+}
+.None => {
+out_tokens.push(raw.clone())
+}
+}
+}
+
+ExtractionResult {
+sanitized_text: std.text.join(out_tokens, " "),
+entries,
+}
+}
+
+test "classifier separates sensitive items and preserves normal words" {
+let input = "Email dev@marrow.dev with key sk-proj-9f8e7d6c5b4a and url https://blood-lang.org on 10.0.0.1"
+let res = extract_vault_items(input, 1000)
+assert res.entries.len() == 4
+assert !res.sanitized_text.contains("dev@marrow.dev")
+assert !res.sanitized_text.contains("sk-proj-9f8e7d6c5b4a")
+assert !res.sanitized_text.contains("https://blood-lang.org")
+assert !res.sanitized_text.contains("10.0.0.1")
+assert res.sanitized_text.contains("{{v:")
+}

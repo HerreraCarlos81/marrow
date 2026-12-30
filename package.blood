@@ -1,0 +1,34 @@
+// Marrow — Compact, canonical memory for AI agents, written in Blood (targets Blood 0.0.27+).
+// Keeping this manifest at the repository root ensures Marrow is indexed by
+// Blood ecosystem directories (e.g. bloodrepos.dev and blood.so) and enforces
+// least-privilege capabilities on every dependency.
+
+Package {
+name: "marrow"
+version: "0.1.0"
+entry: "marrow.main"
+
+deps: [
+// Core typed SQL query layer (requires .Clock for timeouts/metrics).
+Dep { name: "sql", source: .Blood, caps: [.Clock] }
+
+// Pure-Blood SQLite 3 driver used for the two isolated files:
+//   1) memory.db (Base62 vocabulary + encoded memories)
+//   2) vault.db  (non-convertible items: emails, API keys, URLs, etc.)
+Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+
+// Declarative CLI parsing (@derive(cli.Command)).
+
+// HTTP client used ONLY when the user opts into Firebase Firestore sync.
+// Note: in offline mode, RemoteSync.Noop is wired and no network call runs.
+Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+Dep { name: "tls", source: .Blood, caps: [.Fs] }
+]
+
+// Explicit transitive grants (Blood rejects implicit host capabilities).
+grants: [
+Grant { source: .Blood, via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Random, .Stdio] }
+Grant { source: .Blood, via: ["http", "schedule"], caps: [.Clock] }
+Grant { source: .Blood, via: ["http", "tls.io"], caps: [.Fs, .Net] }
+]
+}

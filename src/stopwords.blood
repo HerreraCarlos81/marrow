@@ -1,0 +1,67 @@
+namespace marrow.stopwords
+
+/// Returns true when word (already ASCII-lowercased and trimmed of outer punctuation)
+/// is a low-information filler word (stopword) in English or Portuguese.
+///
+/// Stripping stopwords keeps agent memories dense and focused on entities, actions,
+/// constraints, and facts — reducing both dictionary growth and stored byte size.
+/// Callers can disable this behavior with --keep-stopwords / strip_stopwords: false.
+pub fn is_stopword(word: str) -> bool {
+if word.len() == 0 {
+return true
+}
+
+match word {
+// --- Portuguese stopwords ---
+"a" | "o" | "as" | "os" | "um" | "uma" | "uns" | "umas"
+| "de" | "do" | "da" | "dos" | "das" | "em" | "no" | "na" | "nos" | "nas"
+| "por" | "pelo" | "pela" | "pelos" | "pelas" | "para" | "pra" | "pro"
+| "com" | "sem" | "sob" | "sobre" | "entre" | "ate" | "após" | "apos"
+| "e" | "ou" | "mas" | "porem" | "contudo" | "todavia" | "pois" | "que"
+| "se" | "como" | "quando" | "onde" | "qual" | "quais" | "quem" | "cujo"
+| "este" | "esta" | "estes" | "estas" | "isto"
+| "esse" | "essa" | "esses" | "essas" | "isso"
+| "aquele" | "aquela" | "aqueles" | "aquelas" | "aquilo"
+| "eu" | "tu" | "ele" | "ela" | "nós" | "vos" | "eles" | "elas"
+| "me" | "te" | "lhe" | "lhes" | "meu" | "minha" | "meus" | "minhas"
+| "seu" | "sua" | "seus" | "suas" | "nosso" | "nossa"
+| "ao" | "aos" | "à" | "às" | "num" | "numa" | "nuns" | "numas"
+| "dum" | "duma" | "duns" | "dumas"
+| "ser" | "sao" | "são" | "era" | "eram" | "foi" | "foram" | "eh" | "é"
+| "estar" | "está" | "estao" | "estão" | "estava" | "esteve"
+| "ter" | "tem" | "têm" | "tinha" | "teve" | "ja" | "já"
+| "tambem" | "também" | "muito" | "muita" | "muitos" | "muitas"
+| "entao" | "então" | "assim" | "aqui" | "ali" | "la" | "lá" => true
+
+// --- English stopwords (omitting "as", "do", "no" already covered above) ---
+"the" | "an" | "and" | "or" | "but" | "if" | "then" | "else"
+| "of" | "at" | "by" | "for" | "with" | "about" | "against" | "between"
+| "into" | "through" | "during" | "before" | "after" | "above" | "below"
+| "to" | "from" | "up" | "down" | "in" | "out" | "on" | "off" | "over" | "under"
+| "is" | "am" | "are" | "was" | "were" | "be" | "been" | "being"
+| "have" | "has" | "had" | "having" | "does" | "did" | "doing"
+| "would" | "should" | "could" | "ought" | "will" | "shall" | "can"
+| "that" | "this" | "these" | "those" | "it" | "its" | "itself"
+| "i" | "you" | "he" | "she" | "we" | "they" | "them" | "their" | "theirs"
+| "my" | "your" | "his" | "her" | "our" | "ours"
+| "what" | "which" | "who" | "whom" | "whose" | "where" | "when" | "why" | "how"
+| "so" | "than" | "too" | "very" | "just" | "also" | "only" | "own"
+| "same" | "such" | "until" | "while" | "because" | "there" | "here" => true
+
+e => false
+}
+}
+
+test "stopwords recognizes EN and PT fillers but keeps meaningful words" {
+assert is_stopword("the")
+assert is_stopword("para")
+assert is_stopword("with")
+assert is_stopword("pelo")
+// Never strip negations! ("não" / "not" completely invert meaning.)
+assert !is_stopword("not")
+assert !is_stopword("nao")
+assert !is_stopword("não")
+assert !is_stopword("blood")
+assert !is_stopword("firebase")
+assert !is_stopword("architecture")
+}

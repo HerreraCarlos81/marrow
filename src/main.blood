@@ -1,0 +1,225 @@
+namespace marrow
+
+/// Declarative CLI for Marrow (marrow mcp, marrow save, marrow search, ...).
+@derive(cli.Command)
+@cli.Command(name: "marrow", about: "Compact Base62 memory for AI agents, written in Blood.")
+pub enum Command {
+/// Start the MCP server (JSON-RPC 2.0 over stdio) for Claude Code, OpenCode, Cursor, etc.
+Mcp,
+
+/// Save a new memory (strips stopwords, isolates secrets in vault.db, encodes to Base62).
+Save {
+@cli.Command(positional: true, help: "Memory text to store")
+text: str,
+@cli.Command(short: "n", help: "Namespace (default: default)")
+ns: Option<str> = .None,
+@cli.Command(short: "t", help: "Comma-separated tags")
+tags: Option<str> = .None,
+@cli.Command(help: "Keep EN/PT stopwords instead of stripping them")
+keep_stopwords: bool = false,
+},
+
+/// Search stored memories by keyword (vault references stay redacted).
+Search {
+@cli.Command(positional: true, help: "Search query")
+query: str,
+@cli.Command(short: "n", help: "Optional namespace filter")
+ns: Option<str> = .None,
+@cli.Command(short: "l", help: "Maximum results (default: 10)")
+limit: i64 = 10,
+},
+
+/// List recent memories.
+List {
+@cli.Command(short: "n", help: "Optional namespace filter")
+ns: Option<str> = .None,
+@cli.Command(short: "l", help: "Maximum results (default: 20)")
+limit: i64 = 20,
+},
+
+/// Delete a memory by ID.
+Delete {
+@cli.Command(positional: true, help: "Memory ID")
+id: str,
+},
+
+/// Show compression ratio, vocabulary size, and Firebase sync status.
+Stats,
+
+/// Reveal a single vault entry ({{v:<id>}} or <id>).
+VaultReveal {
+@cli.Command(positional: true, help: "Vault reference ID")
+ref_id: str,
+},
+
+/// Sync with Firebase Firestore and reformulate all local memories to the canonical Base62 table.
+Sync {
+@cli.Command(help: "Also sync vault.db entries (OFF by default; read SECURITY notice first!)")
+sync_vault: bool = false,
+},
+}
+
+priv fn load_config() -> marrow.types.Config needs { std.sys.Env } {
+let home = std.sys.Env.var("HOME") ?? "."
+let data_dir = std.sys.Env.var("MARROW_DIR") ?? "${home}/.marrow"
+marrow.types.Config {
+data_dir: data_dir.clone(),
+memory_db_path: "${data_dir}/memory.db",
+vault_db_path: "${data_dir}/vault.db",
+firebase_project: std.sys.Env.var("MARROW_FIREBASE_PROJECT"),
+firebase_api_key: std.sys.Env.var("MARROW_FIREBASE_API_KEY"),
+firebase_token: std.sys.Env.var("MARROW_FIREBASE_TOKEN"),
+firebase_uid: std.sys.Env.var("MARROW_FIREBASE_UID"),
+}
+}
+
+priv fn run_command(cmd: Command) -> u8
+needs {
+std.sys.Stdio,
+std.sys.Clock,
+marrow.store.MemoryStore,
+marrow.store.VaultStore,
+marrow.sync.RemoteSync,
+}
+{
+try {
+marrow.store.MemoryStore.init()?
+marrow.store.VaultStore.init()?
+
+match cmd {
+Command.Mcp => {
+marrow.mcp.serve_stdio()?
+}
+Command.Save { text, ns, tags, keep_stopwords } => {
+let now = std.sys.Clock.wall().ns / 1000000
+let id = "m_${marrow.base62.encode_u64(now.to_u64())}"
+let saved = marrow.store.save(
+text,
+ns ?? "default",
+tags ?? "",
+!keep_stopwords,
+id,
+now,
+)?
+std.sys.Stdio.write_out("Saved ${saved.id} [${saved.r#namespace}]\n")?
+std.sys.Stdio.write_out("  raw    : ${saved.raw_bytes} bytes\n")?
+std.sys.Stdio.write_out("  encoded: ${saved.encoded_bytes} bytes -> ${saved.encoded}\n")?
+std.sys.Stdio.write_out("  decoded: ${saved.text}\n")?
+}
+Command.Search { query, ns, limit } => {
+let hits = marrow.store.search(query, ns, limit)?
+if hits.len() == 0 {
+std.sys.Stdio.write_out("No matching memories.\n")?
+} else {
+for m in hits {
+std.sys.Stdio.write_out("[${m.id}] (${m.r#namespace}, score ${m.score}) ${m.text}\n")?
+}
+}
+}
+Command.List { ns, limit } => {
+let vocab = marrow.store.MemoryStore.load_vocab()?
+let rows = marrow.store.MemoryStore.list_memories(ns, limit)?
+for m in rows {
+let text = marrow.codec.decode(m.encoded.clone(), vocab.clone())
+let flag = if m.synced == 1 { "synced" } else { "local" }
+std.sys.Stdio.write_out("[${m.id}] (${m.r#namespace}, ${flag}) ${text}\n")?
+}
+}
+Command.Delete { id } => {
+if marrow.store.MemoryStore.delete_memory(id.clone())? {
+std.sys.Stdio.write_out("Deleted ${id}\n")?
+} else {
+std.sys.Stdio.eprintln("Memory not found: ${id}")
+return 1
+}
+}
+Command.Stats => {
+let vc = marrow.store.VaultStore.count()?
+let s = marrow.store.MemoryStore.get_stats(vc)?
+std.sys.Stdio.write_out("Marrow Stats\n")?
+std.sys.Stdio.write_out("  memories          : ${s.memory_count} (${s.unsynced_count} unsynced)\n")?
+std.sys.Stdio.write_out("  vocabulary        : ${s.vocab_size} words (${s.uncanonical_vocab_count} pending canonical sync)\n")?
+std.sys.Stdio.write_out("  vault entries     : ${s.vault_count}\n")?
+std.sys.Stdio.write_out("  bytes (raw -> enc): ${s.total_raw_bytes} -> ${s.total_encoded_bytes} (${s.saved_percent}% saved)\n")?
+std.sys.Stdio.write_out("  vocab epoch       : ${s.vocab_epoch}\n")?
+}
+Command.VaultReveal { ref_id } => {
+let clean1 = ref_id.strip_prefix("{{v:") ?? ref_id.clone()
+let clean = clean1.strip_suffix("}}") ?? clean1.clone()
+match marrow.store.VaultStore.get_entry(clean.clone())? {
+.Some(e) => {
+std.sys.Stdio.write_out("[${e.kind}] ${e.value}\n")?
+}
+.None => {
+std.sys.Stdio.eprintln("Vault entry not found: ${clean}")
+return 1
+}
+}
+}
+Command.Sync { sync_vault } => {
+let report = marrow.sync.reconcile_and_sync(sync_vault)?
+std.sys.Stdio.write_out("Firebase Sync Complete (epoch ${report.new_vocab_epoch})\n")?
+std.sys.Stdio.write_out("  remote vocab pulled      : ${report.remote_vocab_pulled}\n")?
+std.sys.Stdio.write_out("  new words allocated      : ${report.new_words_allocated}\n")?
+std.sys.Stdio.write_out("  local codes remapped     : ${report.local_codes_remapped}\n")?
+std.sys.Stdio.write_out("  local memories re-encoded: ${report.local_memories_reencoded}\n")?
+std.sys.Stdio.write_out("  memories pushed / pulled : ${report.memories_pushed} / ${report.memories_pulled}\n")?
+if sync_vault {
+std.sys.Stdio.write_out("  vault entries synced     : ${report.vault_entries_synced}\n")?
+}
+}
+}
+0
+} catch {
+marrow.types.MarrowError.InvalidBase62 { input } => { std.sys.Stdio.eprintln("error: invalid base62: ${input}"); 1 },
+marrow.types.MarrowError.InvalidNamespace { input } => { std.sys.Stdio.eprintln("error: invalid namespace: ${input}"); 1 },
+marrow.types.MarrowError.NotFound { entity, id } => { std.sys.Stdio.eprintln("error: ${entity} not found: ${id}"); 1 },
+marrow.types.MarrowError.Storage { message } => { std.sys.Stdio.eprintln("error: ${message}"); 1 },
+marrow.types.MarrowError.Sync { message } => { std.sys.Stdio.eprintln("error: ${message}"); 1 },
+marrow.types.MarrowError.SyncConflict { message } => { std.sys.Stdio.eprintln("error: ${message}"); 1 },
+marrow.types.MarrowError.Serialization { message } => { std.sys.Stdio.eprintln("error: ${message}"); 1 },
+marrow.types.MarrowError.Config { message } => { std.sys.Stdio.eprintln("error: ${message}"); 1 },
+marrow.types.MarrowError.Io { message } => { std.sys.Stdio.eprintln("error: ${message}"); 1 },
+std.sys.IoError { .. } => { std.sys.Stdio.eprintln("error: io"); 1 },
+std.Malformed { .. } => { std.sys.Stdio.eprintln("error: malformed input"); 1 },
+std.io.TooLong { .. } => { std.sys.Stdio.eprintln("error: input line too long"); 1 },
+}
+}
+
+pub fn main() -> u8 {
+provide { std.sys.Host } {
+let cfg = load_config()
+let _ = try { std.sys.Fs.make_dir_all(cfg.data_dir.clone())? } catch { e => () }
+let cmd = try { cli.parse<Command>(std.os.args())? } catch { e => return cli.report(e) }
+
+// Wire either Firebase online mode or offline Noop mode at compile-time boundary.
+match (cfg.firebase_project, cfg.firebase_token, cfg.firebase_uid) {
+(.Some(project_id), .Some(bearer_token), .Some(uid)) => {
+let fs_cfg = marrow.sync.FirestoreConfig {
+project_id,
+uid,
+bearer_token,
+base_url: std.sys.Env.var("MARROW_FIREBASE_BASE_URL") ?? "https://firestore.googleapis.com",
+}
+provide {
+marrow.store.MemoryStore.Sqlite(cfg.memory_db_path),
+marrow.store.VaultStore.Sqlite(cfg.vault_db_path),
+marrow.sync.RemoteSync.Firestore(fs_cfg),
+http.Client.Host,
+tls.Unaudited,
+} {
+run_command(cmd)
+}
+}
+_ => {
+provide {
+marrow.store.MemoryStore.Sqlite(cfg.memory_db_path),
+marrow.store.VaultStore.Sqlite(cfg.vault_db_path),
+marrow.sync.RemoteSync.Noop,
+} {
+run_command(cmd)
+}
+}
+}
+}
+}

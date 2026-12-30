@@ -1,0 +1,48 @@
+---
+name: marrow-memory
+description: Persistent, Base62-compressed memory for AI agents with an isolated secret vault, accent-insensitive ranked search and fuzzy fallback. Use whenever you need to remember user preferences, decisions, commands or project context across sessions via the Marrow MCP tools.
+---
+
+# Marrow Memory Skill
+
+Marrow is a local memory store for agents: one binary, MCP over stdio
+(`marrow mcp`), data in `MARROW_DIR` (default `~/.marrow`). No account, no
+network, no API key. Repository: https://github.com/HerreraCarlos81/marrow
+
+## Tools (via MCP)
+
+- `memory_save(content, namespace?, tags?, strip_stopwords?)` — store one
+  concise, factual sentence. Stopwords (EN/PT) are stripped, accents folded,
+  and sensitive items (emails, API keys, URLs, UUIDs, secrets) are
+  automatically isolated in a separate vault DB as `{{v:<id>}}`.
+- `memory_search(query, namespace?, limit?)` — ranked keyword search. Exact
+  terms weigh 1.0; unknown terms expand fuzzy (prefix 0.5, edit distance 1 =
+  0.4, distance 2 = 0.3), so typos still find memories. Accents never matter.
+  Vault references stay redacted.
+- `memory_list(namespace?, limit?)` — recent memories, newest first.
+- `memory_delete(id)` — delete by ID. Only on the user's explicit request.
+- `memory_stats()` — counts, vocabulary size, compression ratio.
+- `vault_reveal(ref_id)` — reveal a `{{v:<id>}}` secret. Call only when the
+  user explicitly needs the value used; never log or repeat it unnecessarily.
+- `memory_sync(sync_vault?)` — optional Firebase canonical sync (experimental).
+  Leave `sync_vault` false unless the user explicitly asks.
+
+## Best practices
+
+- One fact or decision per memory; write the words you would later search for.
+- Namespaces: `global` for cross-project preferences, `<project-name>` for
+  project facts.
+- Search with content words from the memory itself — synonyms do not match,
+  but typos, prefixes, plurals and missing accents do.
+- Prefer searching before asking the user to repeat context.
+- Never save credentials on purpose; if one slips into content, Marrow vaults
+  it automatically, but treat `vault_reveal` as sensitive.
+
+## CLI equivalent
+
+```sh
+marrow save "..." --ns global
+marrow search "keywords"
+marrow list --ns global
+marrow stats
+```

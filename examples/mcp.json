@@ -1,0 +1,13 @@
+{
+    "mcpServers": {
+        "marrow": {
+            "args": [
+                "mcp"
+            ],
+            "command": "/absolute/path/to/marrow",
+            "env": {
+                "MARROW_DIR": "/absolute/path/to/.marrow"
+            }
+        }
+    }
+}

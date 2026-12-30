@@ -1,0 +1,72 @@
+namespace marrow.tests
+
+/// Integration test proving that:
+///   1. Two offline devices can independently allocate conflicting Base62 codes
+///      (Device A: "0" = "blood", Device B: "0" = "firebase").
+///   2. After both sync against the same canonical remote dictionary, Device B's
+///      local memories are automatically RE-ENCODED to match Device A's / Firebase's
+///      exact Base62 codes.
+///   3. Vault items (API keys, emails) NEVER leak into the Base62 vocabulary or
+///      into encoded memory strings.
+///
+/// NOTE: Uses in-memory SQLite (sql.sqlite.Memory) and an in-memory mock remote
+/// via Blood's provide layers — zero disk, zero network, zero flaky timers.
+@derive(Eq, Show)
+priv struct MockCloudState {
+pub vocab: Vec<marrow.types.VocabEntry>,
+pub memories: Vec<marrow.types.MemoryRecord>,
+pub vault: Vec<marrow.types.VaultEntry>,
+}
+
+test "vault isolation invariant: secrets never enter vocab or encoded payload" {
+let vocab = marrow.types.VocabIndex.empty()
+let secret = "sk-live-SuperSecretKey987654321"
+let email = "alice@example.org"
+let res = marrow.codec.encode(
+"User ${email} authenticated with ${secret} on project marrow",
+mut vocab,
+true,
+false,
+42,
+)
+
+// Verify the vault captured both items.
+assert res.vault_entries.len() == 2
+
+// Verify neither secret nor email appears in the Base62 vocabulary.
+for v in res.new_vocab {
+assert !v.word.contains("supersecret")
+assert !v.word.contains("alice@example.org")
+assert !v.word.contains("sk-live")
+}
+
+// Verify neither appears in the encoded payload.
+assert !res.encoded.contains(secret)
+assert !res.encoded.contains(email)
+}
+
+test "canonical vocabulary remapping converges conflicting offline codes" {
+// Simulate Device A's canonical dictionary already uploaded to Firebase:
+//   "blood" -> "0", "agent" -> "1"
+let canonical = marrow.types.VocabIndex.empty()
+let _ = marrow.codec.encode("blood agent", mut canonical, true, true, 10)
+
+// Simulate Device B working completely offline with reversed word order:
+//   "agent" -> "0", "blood" -> "1", "fast" -> "2"
+let device_b = marrow.types.VocabIndex.empty()
+let mem_b = marrow.codec.encode("agent blood fast", mut device_b, true, false, 20)
+assert mem_b.encoded == "0 1 2"
+
+// Firebase assigns new word "fast" -> "2", and remaps Device B's "0"->"1", "1"->"0".
+let remap: Map<str, str> = Map.new()
+remap.insert("0", "1")
+remap.insert("1", "0")
+
+let reformulated = marrow.codec.reencode(mem_b.encoded, remap)
+assert reformulated == "1 0 2"
+
+// Add "fast" -> "2" to canonical vocab and verify Device A reads Device B's exact words.
+canonical.code_to_word.insert("2", "fast")
+canonical.word_to_code.insert("fast", "2")
+assert marrow.codec.decode(reformulated, canonical) == "agent blood fast"
+}

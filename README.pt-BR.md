@@ -1,0 +1,222 @@
+# Marrow
+
+**Memória compacta e canônica para agentes de IA — escrita em [Blood](https://github.com/anomalyco/blood).**
+
+O Marrow dá a qualquer agente uma memória persistente para salvar e buscar em
+milissegundos, sem servidor, sem conta e sem chave de API. As memórias são
+comprimidas em códigos Base62 curtos; segredos (chaves de API, e-mails, URLs,
+UUIDs) são isolados automaticamente num banco-cofre separado e nunca entram
+no vocabulário pesquisável.
+
+- **Um binário, zero serviços.** CLI + servidor MCP (JSON-RPC 2.0 via stdio).
+- **Payloads ~67% menores** em benchmark: cada palavra distinta vira um código
+  Base62 curto (`0`, `1`, …, `9`, `a`–`z`, `A`–`Z`, `10`, …).
+- **Busca que perdoa:** ignora acentos (`memoria` acha `memória`), ranqueia
+  por quantos termos da query casam e tem fallback fuzzy para erros de
+  digitação e prefixos — tudo local e determinístico, sem embeddings e sem
+  rede.
+- **Segredo fora da busca:** tokens sensíveis vão para `vault.db` e aparecem
+  só como `{{v:<id>}}` até serem revelados explicitamente.
+- **Domínio público.** [Unlicense](LICENSE) — faça fork, venda, embuta, sem
+  restrições.
+
+> ⚠️ **Pré-alfa.** O Marrow é construído sobre a Blood, linguagem em pré-alfa
+> inicial, sem garantia de compatibilidade antes da 1.0. Criptografia e TLS
+> da Blood não foram auditados — não dependa deles em produção. O sync
+> opcional com Firebase compila, mas ainda não foi exercitado de ponta a
+> ponta (veja [Limitações](#limitações)).
+
+## Início rápido (< 1 minuto)
+
+Requisitos: Linux x86-64/arm64 ou macOS em Apple Silicon, Clang 16+.
+
+```sh
+# 1. Instale a toolchain da Blood
+curl -fsSL https://blood-lang.org/install.sh | sh
+export PATH="$HOME/.blood/bin:$PATH"
+
+# 2. Clone e compile o Marrow
+git clone https://github.com/HerreraCarlos81/marrow.git
+cd marrow
+./install.sh
+```
+
+O `install.sh` trava as dependências, checa, testa, gera o binário release e
+imprime uma config MCP pronta para colar, com caminhos absolutos. Manualmente,
+o equivalente é:
+
+```sh
+blood pkg lock && blood check && blood test && blood build --release
+```
+
+Primeira memória:
+
+```sh
+./marrow save "O agente prefere Blood com a chave sk-proj-1234567890" --ns teste
+./marrow search "blood"
+./marrow list --ns teste
+./marrow stats
+```
+
+Stopwords são removidas, a chave vai para o cofre e o resto vira códigos
+Base62. Os dados ficam em `~/.marrow` (`memory.db` + `vault.db`); use
+`MARROW_DIR` para mudar.
+
+## Conecte seu agente (MCP)
+
+O Marrow fala MCP via stdio: `marrow mcp`. Todo agente com MCP usa o mesmo
+formato — comando, args `["mcp"]` e, opcionalmente, `MARROW_DIR`. Use
+caminhos absolutos (rode `./install.sh` e copie a saída). Ferramentas:
+`memory_save`, `memory_search`, `memory_list`, `memory_delete`,
+`memory_stats`, `vault_reveal`, `memory_sync`.
+
+### Claude Code
+
+```sh
+claude mcp add marrow -- /caminho/absoluto/marrow mcp
+```
+
+Ou em `.mcp.json` na raiz do projeto:
+
+```json
+{
+  "mcpServers": {
+    "marrow": {
+      "command": "/caminho/absoluto/marrow",
+      "args": ["mcp"],
+      "env": { "MARROW_DIR": "/caminho/absoluto/.marrow" }
+    }
+  }
+}
+```
+
+### Codex
+
+Em `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.marrow]
+command = "/caminho/absoluto/marrow"
+args = ["mcp"]
+env = { MARROW_DIR = "/caminho/absoluto/.marrow" }
+```
+
+### OpenCode
+
+Em `opencode.json`:
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "marrow": {
+      "type": "local",
+      "command": ["/caminho/absoluto/marrow", "mcp"],
+      "environment": { "MARROW_DIR": "/caminho/absoluto/.marrow" },
+      "enabled": true
+    }
+  }
+}
+```
+
+### Cursor / VS Code / Hermes / MCP genérico
+
+Cursor (`.cursor/mcp.json`), Hermes e a maioria dos clientes aceitam o
+formato genérico; o VS Code usa os mesmos campos sob `"servers"` em
+`.vscode/mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "marrow": {
+      "command": "/caminho/absoluto/marrow",
+      "args": ["mcp"],
+      "env": { "MARROW_DIR": "/caminho/absoluto/.marrow" }
+    }
+  }
+}
+```
+
+Compartilhar um `MARROW_DIR` entre agentes compartilha a memória (vale o
+locking do SQLite); um diretório por agente isola, e namespaces separam
+projetos dentro do mesmo banco.
+
+### Sem MCP? Use a CLI
+
+```sh
+marrow save "Carlos prefere etanol: mediu 11,8 km/l contra 12,5 gasolina" --ns global
+marrow search "etanol consumo"               # ranqueado, sem acento, com fuzzy
+marrow search "notebook orcameto"            # erro de digitação? o fuzzy acha
+marrow list --ns global --limit 20
+marrow delete m_xxxxxxxx
+marrow vault-reveal '{{v:a_xxxxxxxx}}'       # só quando precisar do segredo
+marrow stats
+```
+
+## Como funciona
+
+**Salvar** roda um pipeline de 3 estágios: (1) extração de segredos para o
+`vault.db` como `{{v:<id>}}`; (2) normalização — minúsculas, pontuação das
+pontas removida, **acentos dobrados** (`memória` → `memoria`, `ç` → `c`) e
+stopwords EN/PT removidas (negações ficam); (3) codificação Base62 pelo
+dicionário palavra→código, alocando o próximo código para palavra nova.
+
+**Buscar** converte a query do mesmo jeito e pontua cada memória pelos termos
+distintos que ela contém: match exato vale **1,0**; termo desconhecido
+expande fuzzy sobre o vocabulário — prefixo direto **0,5**, distância de
+edição 1 vale **0,4**, distância 2 vale **0,3**. Ordena por score e depois
+recência, sem teto de candidatos. Acento nunca importa; sinônimo não casa —
+busque com as palavras da própria memória.
+
+**Armazenamento**: dois arquivos SQLite comuns (driver puro em Blood),
+`memory.db` e `vault.db`. Faça backup como qualquer arquivo.
+
+**Sync canônico (opcional)**: com Firebase configurado, `marrow sync`
+reconcilia o vocabulário local com um dicionário canônico no Firestore e
+re-codifica todas as memórias, para vários dispositivos/agentes concordarem
+com o significado de cada código. Sync do cofre só com `--sync-vault`.
+
+## Configuração
+
+| Variável | Significado |
+|---|---|
+| `MARROW_DIR` | Diretório de dados (padrão `~/.marrow`) |
+| `MARROW_FIREBASE_PROJECT` | Projeto Firestore (só sync) |
+| `MARROW_FIREBASE_UID` | ID do usuário Firebase (só sync) |
+| `MARROW_FIREBASE_TOKEN` | Token de ID Firebase (só sync) |
+| `MARROW_FIREBASE_API_KEY` | Chave de API Firebase (só sync) |
+| `MARROW_FIREBASE_BASE_URL` | Endpoint Firestore alternativo (ex.: proxy TLS auditado) |
+
+Regras do Firestore isolando cada usuário em `users/{uid}/…` estão em
+[`firebase/firestore.rules`](firebase/firestore.rules).
+
+## Segurança
+
+- O cofre é **isolamento, não criptografia**: `vault.db` é um SQLite local.
+  Proteja com permissões de arquivo e nunca commite (o `.gitignore` já exclui
+  `*.db`).
+- Busca e decodificação sempre mostram segredos como `{{v:<id>}}`;
+  `vault_reveal` é o único caminho de volta.
+- Offline por padrão: nenhuma chamada de rede sem você configurar e invocar
+  o sync. TLS/crypto da Blood não são auditados.
+
+## Limitações
+
+- Blood é pré-alfa; sintaxe e assinaturas podem mudar. Marrow mira Blood
+  0.0.27+.
+- Sync Firebase implementado e compilando, mas não validado de ponta a ponta.
+  Trate como experimental.
+- Sem busca semântica/sinônimos, por desenho: exact + fuzzy nas suas palavras.
+- O texto decodificado mostra a forma normalizada (minúsculas, sem acentos,
+  sem stopwords) — o Marrow guarda palavras-chave, não prosa.
+- Um escritor por vez por diretório de dados (SQLite).
+
+## Para agentes compilando do zero
+
+Veja [AGENT_BUILD_GUIDE.md](AGENT_BUILD_GUIDE.md). Agentes que leem skills
+podem usar [SKILL.md](SKILL.md) diretamente.
+
+## Licença
+
+[Unlicense](LICENSE) — domínio público. Copie, modifique, publique, venda,
+embuta: sem restrições, sem atribuição obrigatória.

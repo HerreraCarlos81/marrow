@@ -1,0 +1,601 @@
+namespace marrow.codec
+
+/// Output of encoding a single memory into Marrow's compact Base62 representation.
+pub struct EncodeOutput {
+/// Space-separated Base62 word codes and {{v:...}} vault placeholders.
+pub encoded: str,
+/// Brand-new vocabulary entries created while encoding this memory.
+/// Must be persisted to memory.db inside the same transaction as the memory.
+pub new_vocab: Vec<marrow.types.VocabEntry>,
+/// Sensitive / non-convertible items extracted for vault.db.
+pub vault_entries: Vec<marrow.types.VaultEntry>,
+}
+
+/// Normalizes a regular word into its dictionary key: outer punctuation
+/// stripped, Latin diacritics folded to their base letter (memória == memoria,
+/// ação == acao, coração == coracao), combining marks (U+0300–U+036F) removed,
+/// then ASCII-lowercased. Save and search share this normalization, so an
+/// accented query matches unaccented text and vice versa. The decoded text
+/// therefore shows the folded form; the original accents are not preserved.
+pub fn normalize_word(raw: str) -> str {
+let trimmed = marrow.classifier.strip_outer_punct(raw)
+std.text.ascii_lower_str(fold_accents(trimmed))
+}
+
+/// Folds Latin-1 / Latin Extended-A diacritics to ASCII base letters by
+/// inspecting UTF-8 byte pairs. Unmapped sequences pass through untouched.
+priv fn fold_accents(s: str) -> str {
+let bytes = std.bytes.of_str(s)
+let out = std.bytes.Bytes.new()
+let i: u64 = 0
+while i < bytes.len() {
+let b = bytes[i]
+// Combining diacritical marks U+0300–U+036F: CC 80–BF, CD 80–AF. Drop them
+// so decomposed forms (e + combining acute) fold like precomposed ones (é).
+if (b == 0xCC || b == 0xCD) && i + 1 < bytes.len() && bytes[i + 1] >= 0x80 && bytes[i + 1] <= 0xBF && (b == 0xCC || bytes[i + 1] <= 0xAF) {
+i = i + 2
+continue
+}
+if (b == 0xC3 || b == 0xC4 || b == 0xC5) && i + 1 < bytes.len() && bytes[i + 1] >= 0x80 && bytes[i + 1] <= 0xBF {
+let folded = fold_pair(b, bytes[i + 1])
+if folded.len() > 0 {
+out.push_str(folded)
+i = i + 2
+continue
+}
+}
+out.push_byte(b)
+i = i + 1
+}
+out.into_str_lossy()
+}
+
+/// Maps a two-byte UTF-8 sequence (lead, continuation) to its folded ASCII
+/// form, or "" when the character has no folding and must pass through.
+priv fn fold_pair(lead: u8, cont: u8) -> str {
+if lead == 0xC3 {
+// U+00C0–U+00FF: À–ÿ (second byte 0x80–0xBF).
+if (cont >= 0x80 && cont <= 0x85) || (cont >= 0xA0 && cont <= 0xA5) { return "a" }
+if cont == 0x86 || cont == 0xA6 { return "ae" }
+if cont == 0x87 || cont == 0xA7 { return "c" }
+if (cont >= 0x88 && cont <= 0x8B) || (cont >= 0xA8 && cont <= 0xAB) { return "e" }
+if (cont >= 0x8C && cont <= 0x8F) || (cont >= 0xAC && cont <= 0xAF) { return "i" }
+if cont == 0x90 || cont == 0xB0 { return "d" }
+if cont == 0x91 || cont == 0xB1 { return "n" }
+if (cont >= 0x92 && cont <= 0x96) || (cont >= 0xB2 && cont <= 0xB6) || cont == 0x98 || cont == 0xB8 { return "o" }
+if (cont >= 0x99 && cont <= 0x9C) || (cont >= 0xB9 && cont <= 0xBC) { return "u" }
+if cont == 0x9D || cont == 0xBD || cont == 0xBF { return "y" }
+if cont == 0x9F { return "ss" }
+return ""
+}
+if lead == 0xC4 {
+// Đ đ (U+0110–U+0111).
+if cont == 0x90 || cont == 0x91 { return "d" }
+return ""
+}
+// lead == 0xC5: Œ œ, Š š, Ž ž, Ÿ, Ł ł.
+if cont == 0x92 || cont == 0x93 { return "oe" }
+if cont == 0xA0 || cont == 0xA1 { return "s" }
+if cont == 0xBD || cont == 0xBE { return "z" }
+if cont == 0xB8 { return "y" }
+if cont == 0x81 || cont == 0x82 { return "l" }
+""
+}
+
+/// Compresses raw_text using the 3-stage Marrow pipeline:
+///   1. Extract non-convertible/sensitive tokens -> {{v:<id>}} placeholders.
+///   2. Normalize & optionally strip stopwords (EN + PT filler words).
+///   3. Replace each remaining word with its shortest Base62 code, allocating a
+///      new code whenever a previously unseen word arrives.
+///
+/// Why keep a single space between Base62 tokens?
+/// Because codes are variable-length ("1" and "0" vs "10"). A single ASCII
+/// space (0x20) is unambiguous, grep-friendly, and keeps token lookup O(1) without
+/// prefix-tree rebalancing on every newly inserted word.
+pub fn encode(
+raw_text: str,
+mut vocab: marrow.types.VocabIndex,
+strip_stopwords: bool,
+is_canonical: bool,
+now_ts: i64,
+) -> EncodeOutput {
+let extracted = marrow.classifier.extract_vault_items(raw_text, now_ts)
+let codes: Vec<str> = []
+let new_vocab: Vec<marrow.types.VocabEntry> = []
+let canonical_flag: i64 = if is_canonical { 1 } else { 0 }
+
+for tok in extracted.sanitized_text.split_whitespace() {
+// Vault placeholders are never looked up or inserted in the Base62 dictionary.
+if marrow.classifier.is_vault_placeholder(tok) {
+codes.push(tok.clone())
+continue
+}
+
+let word = normalize_word(tok)
+if word.len() == 0 {
+continue
+}
+if strip_stopwords && marrow.stopwords.is_stopword(word.clone()) {
+continue
+}
+
+match vocab.word_to_code.get_cloned(word.clone()) {
+.Some(existing_code) => {
+codes.push(existing_code.clone())
+}
+.None => {
+let seq = vocab.next_seq
+vocab.next_seq = seq + 1
+let code = marrow.base62.encode_u64(seq.to_u64())
+vocab.word_to_code.insert(word.clone(), code.clone())
+vocab.code_to_word.insert(code.clone(), word.clone())
+new_vocab.push(marrow.types.VocabEntry {
+code: code.clone(),
+word,
+seq,
+is_canonical: canonical_flag,
+})
+codes.push(code)
+}
+}
+}
+
+EncodeOutput {
+encoded: std.text.join(codes, " "),
+new_vocab,
+vault_entries: extracted.entries,
+}
+}
+
+/// Decodes a Base62-encoded memory back into readable words.
+/// Vault references ({{v:...}}) remain redacted by design.
+pub fn decode(encoded: str, vocab: marrow.types.VocabIndex) -> str {
+if encoded.len() == 0 {
+return ""
+}
+
+let words: Vec<str> = []
+for tok in encoded.split_whitespace() {
+if marrow.classifier.is_vault_placeholder(tok) {
+words.push(tok.clone())
+} else {
+match vocab.code_to_word.get_cloned(tok.clone()) {
+.Some(word) => words.push(word.clone())
+.None => words.push("?${tok}") // Defensive marker if vocab is ever incomplete
+}
+}
+}
+std.text.join(words, " ")
+}
+
+/// Reformulates (re-encodes) an encoded memory using a local_code -> canonical_code
+/// translation map built during Firebase synchronization.
+///
+/// Guarantees:
+///   - Vault placeholders ({{v:...}}) pass through untouched.
+///   - Every Base62 code present in remap is rewritten to the user's canonical Firebase code.
+///   - decode(reencode(m, remap), canonical_vocab) == decode(m, local_vocab).
+pub fn reencode(encoded: str, remap: Map<str, str>) -> str {
+if encoded.len() == 0 {
+return ""
+}
+
+let out: Vec<str> = []
+for tok in encoded.split_whitespace() {
+if marrow.classifier.is_vault_placeholder(tok) {
+out.push(tok.clone())
+} else {
+match remap.get_cloned(tok.clone()) {
+.Some(new_code) => out.push(new_code.clone())
+.None => out.push(tok.clone())
+}
+}
+}
+std.text.join(out, " ")
+}
+
+/// Counts how many distinct query codes appear as tokens in an encoded
+/// memory. Query codes are expected deduplicated (see query_to_codes), so
+/// the score is the number of distinct matched keywords.
+pub fn match_score(encoded: str, query_codes: Vec<str>) -> i64 {
+let tokens = encoded.split_whitespace()
+let score: i64 = 0
+for qc in query_codes {
+for t in tokens {
+if t == qc {
+score = score + 1
+break
+}
+}
+}
+score
+}
+
+/// Normalizes a search query into the set of existing Base62 codes that match its keywords.
+/// Used to search directly over encoded memories without decoding the whole database!
+/// Codes are deduplicated (first occurrence wins) so repeating a query word
+/// does not inflate the match score. Unknown words and stopwords are dropped.
+pub fn query_to_codes(query: str, vocab: marrow.types.VocabIndex) -> Vec<str> {
+let out: Vec<str> = []
+for tok in query.split_whitespace() {
+let code: Option<str> = if marrow.classifier.is_vault_placeholder(tok) {
+.Some(tok.clone())
+} else {
+let word = normalize_word(tok)
+if word.len() == 0 || marrow.stopwords.is_stopword(word.clone()) {
+.None
+} else {
+vocab.word_to_code.get_cloned(word)
+}
+}
+if code is .Some(c) {
+let seen = false
+for existing in out {
+if existing == c {
+seen = true
+break
+}
+}
+if !seen {
+out.push(c.clone())
+}
+}
+}
+out
+}
+
+/// One vocabulary code a query term can match, with its relevance weight:
+/// 1.0 for an exact term, less for a fuzzy expansion (see fuzzy_candidates).
+pub struct WeightedCode {
+pub code: str,
+pub weight: f64,
+}
+
+/// One distinct query term and every code it can match. A memory earns, per
+/// term, the best weight among the candidates it contains.
+pub struct QueryTerm {
+pub candidates: Vec<WeightedCode>,
+}
+
+priv struct FuzzyCandidate {
+weight: f64,
+word: str,
+}
+
+priv fn is_all_digits(s: str) -> bool {
+if s.len() == 0 {
+return false
+}
+for b in std.bytes.of_str(s) {
+if b < 48 || b > 57 {
+return false
+}
+}
+true
+}
+
+/// Levenshtein distance over bytes, capped: returns cap + 1 as soon as the
+/// distance provably exceeds cap. Normalized words are accent-folded, so
+/// byte distance matches character distance for the Latin vocabulary.
+priv fn levenshtein_capped(a: str, b: str, cap: u64) -> u64 {
+let ab = std.bytes.of_str(a)
+let bb = std.bytes.of_str(b)
+let prev: Vec<u64> = []
+let j: u64 = 0
+while j <= bb.len() {
+prev.push(j)
+j = j + 1
+}
+let i: u64 = 1
+while i <= ab.len() {
+let cur: Vec<u64> = [i]
+let best = i
+let k: u64 = 1
+while k <= bb.len() {
+let cost: u64 = if ab[i - 1] == bb[k - 1] { 0 } else { 1 }
+let del = prev[k] + 1
+let ins = cur[k - 1] + 1
+let sub = prev[k - 1] + cost
+let cell = if del < ins { del } else { ins }
+if sub < cell {
+cell = sub
+}
+cur.push(cell)
+if cell < best {
+best = cell
+}
+k = k + 1
+}
+if best > cap {
+return cap + 1
+}
+prev = cur
+i = i + 1
+}
+prev[bb.len()]
+}
+
+/// Fuzzy expansion for a query term that does NOT exist in the vocabulary,
+/// replicating the bench-validated weights (marrow-bench RELATORIO-fuzzy.md):
+/// direct prefix (truncated query, odonto -> odontograma) 0.5; reverse
+/// prefix (observava -> observa) 0.5 x matched fraction, so a short common
+/// word cannot outrank the intended one; Levenshtein 1 = 0.4, distance 2 =
+/// 0.3 (only for terms longer than 5). Purely numeric terms and terms
+/// shorter than 3 never expand. At most 20 candidates, best first.
+priv fn fuzzy_candidates(term: str, vocab: marrow.types.VocabIndex) -> Vec<WeightedCode> {
+let out: Vec<WeightedCode> = []
+if is_all_digits(term.clone()) || term.len() < 3 {
+return out
+}
+let cap: u64 = if term.len() <= 5 { 1 } else { 2 }
+let found: Vec<FuzzyCandidate> = []
+for word in vocab.word_to_code.keys() {
+if is_all_digits(word.clone()) || word == term {
+continue
+}
+let weight: f64 = 0.0
+if term.len() >= 4 && word.starts_with(term.clone()) {
+weight = 0.5
+} else if word.len() >= 4 && term.starts_with(word.clone()) && term.len() - word.len() <= 3 {
+weight = 0.5 * word.len().to_f64() / term.len().to_f64()
+} else if (word.len() >= term.len() && word.len() - term.len() <= cap) || (term.len() > word.len() && term.len() - word.len() <= cap) {
+let d = levenshtein_capped(term.clone(), word.clone(), cap)
+if d <= cap {
+weight = if d == 1 { 0.4 } else { 0.3 }
+}
+}
+if weight > 0.0 {
+found.push(FuzzyCandidate { weight, word: word.clone() })
+}
+}
+// Insertion sort: weight descending, word ascending on ties (deterministic,
+// matching the prototype). Candidate sets are small; the vocabulary scan
+// above is the real cost.
+let sorted: Vec<FuzzyCandidate> = []
+for cand in found {
+let pos = sorted.len()
+let s: u64 = 0
+while s < sorted.len() {
+if cand.weight > sorted[s].weight || (cand.weight == sorted[s].weight && cand.word < sorted[s].word) {
+pos = s
+break
+}
+s = s + 1
+}
+sorted.push(cand.clone())
+let t = sorted.len() - 1
+while t > pos {
+sorted[t] = sorted[t - 1].clone()
+t = t - 1
+}
+sorted[pos] = cand.clone()
+}
+for cand in sorted {
+if out.len() >= 20 {
+break
+}
+if vocab.word_to_code.get_cloned(cand.word.clone()) is .Some(code) {
+out.push(WeightedCode { code, weight: cand.weight })
+}
+}
+out
+}
+
+/// Normalizes a search query into distinct weighted terms. Known words match
+/// exactly (weight 1.0) and never expand; unknown words expand fuzzy over
+/// the vocabulary (fuzzy-always, no result-count threshold). Stopwords are
+/// dropped, repeated terms count once, and a term with no exact or fuzzy
+/// candidate contributes nothing and is omitted.
+pub fn query_terms(query: str, vocab: marrow.types.VocabIndex) -> Vec<QueryTerm> {
+let terms: Vec<QueryTerm> = []
+let seen: Vec<str> = []
+for tok in query.split_whitespace() {
+if marrow.classifier.is_vault_placeholder(tok) {
+let dup = false
+for s in seen {
+if s == tok {
+dup = true
+break
+}
+}
+if !dup {
+seen.push(tok.clone())
+terms.push(QueryTerm { candidates: [WeightedCode { code: tok.clone(), weight: 1.0 }] })
+}
+continue
+}
+let word = normalize_word(tok)
+if word.len() == 0 || marrow.stopwords.is_stopword(word.clone()) {
+continue
+}
+let dup = false
+for s in seen {
+if s == word {
+dup = true
+break
+}
+}
+if dup {
+continue
+}
+seen.push(word.clone())
+if vocab.word_to_code.get_cloned(word.clone()) is .Some(code) {
+terms.push(QueryTerm { candidates: [WeightedCode { code, weight: 1.0 }] })
+} else {
+let candidates = fuzzy_candidates(word, vocab.clone())
+if candidates.len() > 0 {
+terms.push(QueryTerm { candidates })
+}
+}
+}
+terms
+}
+
+/// Weighted relevance of an encoded memory: per distinct query term, the
+/// best candidate weight present as a token, summed over terms.
+pub fn weighted_match_score(encoded: str, terms: Vec<QueryTerm>) -> f64 {
+let tokens = encoded.split_whitespace()
+let score: f64 = 0.0
+for term in terms {
+let best: f64 = 0.0
+for cand in term.candidates {
+if cand.weight > best {
+for t in tokens {
+if t == cand.code {
+best = cand.weight
+break
+}
+}
+}
+}
+score = score + best
+}
+score
+}
+
+test "encode strips stopwords, isolates vault, and decodes cleanly" {
+let vocab = marrow.types.VocabIndex.empty()
+let res = encode(
+"The user prefers Blood for fast memory with key sk-test-1234567890",
+mut vocab,
+true,
+false,
+100,
+)
+assert res.vault_entries.len() == 1
+// Non-stopwords: user, prefers, blood, fast, memory, key (the, for, with stripped)
+assert res.new_vocab.len() == 6
+let decoded = decode(res.encoded.clone(), vocab)
+assert decoded.contains("user prefers blood fast memory key {{v:")
+assert !decoded.contains("sk-test-1234567890")
+}
+
+test "reencode preserves exact meaning under canonical remapping" {
+let local_vocab = marrow.types.VocabIndex.empty()
+let res = encode("blood memory fast", mut local_vocab, true, false, 100)
+// Local: blood="0", memory="1", fast="2"
+assert res.encoded == "0 1 2"
+
+// Suppose Firebase already assigned blood="z", memory="4", fast="10"
+let remap: Map<str, str> = Map.new()
+remap.insert("0", "z")
+remap.insert("1", "4")
+remap.insert("2", "10")
+
+let canonical_encoded = reencode(res.encoded, remap)
+assert canonical_encoded == "z 4 10"
+
+let canonical_vocab = marrow.types.VocabIndex.empty()
+canonical_vocab.code_to_word.insert("z", "blood")
+canonical_vocab.code_to_word.insert("4", "memory")
+canonical_vocab.code_to_word.insert("10", "fast")
+
+assert decode(canonical_encoded, canonical_vocab) == decode("0 1 2", local_vocab)
+}
+
+test "normalize_word folds Latin accents and combining marks" {
+assert normalize_word("Memória") == "memoria"
+assert normalize_word("memoria") == "memoria"
+assert normalize_word("AÇÃO") == "acao"
+assert normalize_word("coração") == "coracao"
+assert normalize_word("Balneário") == "balneario"
+assert normalize_word("José") == "jose"
+assert normalize_word("ñandú") == "nandu"
+assert normalize_word("ç") == "c"
+assert normalize_word("Ÿ") == "y"
+assert normalize_word("Æsop") == "aesop"
+assert normalize_word("Œuvre") == "oeuvre"
+assert normalize_word("straße") == "strasse"
+// Decomposed form: "memo" + combining acute (U+0301) + "ria".
+assert normalize_word("memo\u{301}ria") == "memoria"
+assert normalize_word("(Memória),") == "memoria"
+}
+
+test "accented and unaccented forms share one vocabulary code" {
+let vocab = marrow.types.VocabIndex.empty()
+let res = encode("A memória afetiva guarda a memoria antiga", mut vocab, true, false, 100)
+// memória/memoria collapse to a single vocab entry and a single code.
+let codes = query_to_codes("MEMÓRIA memoria memória", vocab.clone())
+assert codes.len() == 1
+assert res.encoded.contains(codes[0])
+let decoded = decode(res.encoded.clone(), vocab)
+assert decoded.contains("memoria afetiva")
+assert !decoded.contains("memória")
+}
+
+test "query_to_codes deduplicates repeated query words" {
+let vocab = marrow.types.VocabIndex.empty()
+let _ = encode("blood memory fast", mut vocab, true, false, 100)
+let codes = query_to_codes("blood blood memory blood", vocab)
+assert codes.len() == 2
+}
+
+test "match_score counts distinct matched query codes" {
+assert match_score("0 1 2 {{v:k1}}", ["0", "2", "9"]) == 2
+assert match_score("0 0 0", ["0"]) == 1
+assert match_score("3 4", ["0", "1"]) == 0
+assert match_score("", ["0"]) == 0
+assert match_score("{{v:k1}} 5", ["{{v:k1}}"]) == 1
+}
+
+test "fuzzy expansion finds typo distance 1 and 2 at reduced weight" {
+let vocab = marrow.types.VocabIndex.empty()
+let res = encode("notebook orcamento quilombola", mut vocab, true, false, 100)
+// notebok -> notebook (distance 1) weighs 0.4; notbok -> notebook (2) 0.3.
+let t1 = query_terms("notebok", vocab.clone())
+assert t1.len() == 1
+assert weighted_match_score(res.encoded.clone(), t1) == 0.4
+let t2 = query_terms("notbok", vocab.clone())
+assert weighted_match_score(res.encoded.clone(), t2) == 0.3
+// orcameto -> orcamento (distance 1).
+let t3 = query_terms("orcameto", vocab.clone())
+assert weighted_match_score(res.encoded.clone(), t3) == 0.4
+}
+
+test "fuzzy direct prefix weighs 0.5 and beats shorter common word" {
+let vocab = marrow.types.VocabIndex.empty()
+let res = encode("notebook note odontograma", mut vocab, true, false, 100)
+// odonto -> odontograma direct prefix.
+let t = query_terms("odonto", vocab.clone())
+assert weighted_match_score(res.encoded.clone(), t) == 0.5
+// noteb: notebook direct prefix (0.5) must outrank note reverse prefix.
+let codes = query_to_codes("notebook", vocab.clone())
+let t2 = query_terms("noteb", vocab.clone())
+assert weighted_match_score(codes[0], t2) == 0.5
+}
+
+test "known query term never expands fuzzy" {
+let vocab = marrow.types.VocabIndex.empty()
+let _ = encode("notebook notebooks", mut vocab, true, false, 100)
+let terms = query_terms("notebook", vocab.clone())
+assert terms.len() == 1
+assert terms[0].candidates.len() == 1
+assert terms[0].candidates[0].weight == 1.0
+// A memory holding only the plural scores 0 for the exact singular query.
+let plural = query_to_codes("notebooks", vocab.clone())
+assert weighted_match_score(plural[0], terms) == 0.0
+}
+
+test "fuzzy weight ranks below exact and sums per term" {
+let vocab = marrow.types.VocabIndex.empty()
+let _ = encode("notebook orcamento", mut vocab, true, false, 100)
+let nb = query_to_codes("notebook", vocab.clone())
+let orc = query_to_codes("orcamento", vocab.clone())
+let terms = query_terms("notebook orcameto", vocab.clone())
+// Both terms present: 1.0 exact + 0.4 fuzzy.
+assert weighted_match_score("${nb[0]} ${orc[0]}", terms.clone()) == 1.4
+// Exact-only beats fuzzy-only.
+assert weighted_match_score(nb[0], terms.clone()) == 1.0
+assert weighted_match_score(orc[0], terms) == 0.4
+}
+
+test "unknown term without neighbor, numeric and short terms return no terms" {
+let vocab = marrow.types.VocabIndex.empty()
+let _ = encode("notebook 778899 garagem", mut vocab, true, false, 100)
+assert query_terms("xablauinexistente", vocab.clone()).len() == 0
+assert query_terms("77889", vocab.clone()).len() == 0
+assert query_terms("nb", vocab.clone()).len() == 0
+// Repeated unknown term expands once, not twice.
+let terms = query_terms("notebok notebok", vocab.clone())
+assert terms.len() == 1
+}

@@ -1,0 +1,164 @@
+namespace marrow.types
+
+/// Unified error type for Marrow operations.
+/// Every failure is explicit in function signatures via fails { marrow.types.MarrowError }.
+@derive(Eq, Show)
+pub enum MarrowError {
+InvalidBase62 { input: str },
+InvalidNamespace { input: str },
+NotFound { entity: str, id: str },
+Storage { message: str },
+Sync { message: str },
+SyncConflict { message: str },
+Serialization { message: str },
+Config { message: str },
+Io { message: str },
+}
+
+/// Validates that a namespace contains only safe ASCII identifiers (a-z, 0-9, -, _).
+pub fn is_valid_namespace(s: str) -> bool {
+if s.len() == 0 || s.len() > 64 {
+return false
+}
+for b in std.bytes.of_str(s) {
+let is_lower = b >= 97 && b <= 122
+let is_digit = b >= 48 && b <= 57
+let is_sep = b == 45 || b == 95
+if !is_lower && !is_digit && !is_sep {
+return false
+}
+}
+true
+}
+
+/// A single bidirectional mapping in the dynamic Base62 vocabulary.
+/// is_canonical == 1 means the code matches the user's Firebase canonical table.
+/// is_canonical == 0 means the code was allocated offline and will be remapped on sync.
+@derive(sql.Row, std.Json, Eq, Show)
+pub struct VocabEntry {
+pub code: str,
+pub word: str,
+pub seq: i64,
+pub is_canonical: i64 = 0,
+}
+
+/// In-memory view of the bidirectional Base62 vocabulary for fast encoding/decoding.
+pub struct VocabIndex {
+pub word_to_code: Map<str, str>,
+pub code_to_word: Map<str, str>,
+pub next_seq: i64,
+}
+
+pub fn VocabIndex.empty() -> VocabIndex {
+VocabIndex {
+word_to_code: Map.new(),
+code_to_word: Map.new(),
+next_seq: 0,
+}
+}
+
+/// Builds an in-memory index from persisted VocabEntry rows.
+pub fn VocabIndex.from_entries(entries: Vec<VocabEntry>) -> VocabIndex {
+let idx = VocabIndex.empty()
+for e in entries {
+idx.word_to_code.insert(e.word.clone(), e.code.clone())
+idx.code_to_word.insert(e.code.clone(), e.word.clone())
+if e.seq + 1 > idx.next_seq {
+idx.next_seq = e.seq + 1
+}
+}
+idx
+}
+
+/// A compact memory stored in memory.db.
+/// encoded holds space-separated Base62 word codes plus vault placeholders ({{v:...}}).
+/// Example: "0 1 2 {{v:k0}} 3 Z 10"
+@derive(sql.Row, std.Json, Eq, Show)
+pub struct MemoryRecord {
+pub id: str,
+pub r#namespace: str,
+pub tags: str,
+pub encoded: str,
+pub raw_bytes: i64,
+pub encoded_bytes: i64,
+pub vocab_epoch: i64 = 0,
+pub updated_at: i64 = 0,
+pub synced: i64 = 0,
+}
+
+/// Human/LLM-readable memory returned by CLI and MCP tools.
+/// By default, vault references remain redacted as {{v:<id>}}.
+@derive(std.Json, Eq, Show)
+pub struct DecodedMemory {
+pub id: str,
+pub r#namespace: str,
+pub tags: str,
+pub text: str,
+pub encoded: str,
+pub raw_bytes: i64,
+pub encoded_bytes: i64,
+pub vocab_epoch: i64,
+pub updated_at: i64,
+/// Search relevance: summed best weight per distinct query term (exact
+/// match 1.0, fuzzy expansion less; see codec.query_terms). 0 outside
+/// search results (save/list). Higher is a better match.
+pub score: f64 = 0.0,
+}
+
+/// Non-convertible or sensitive item stored exclusively in vault.db.
+/// Kept physically isolated from memory.db and never sent to Firebase unless
+/// the user explicitly passes --sync-vault.
+@derive(sql.Row, std.Json, Eq, Show)
+pub struct VaultEntry {
+pub id: str,
+pub kind: str,
+pub value: str,
+pub created_at: i64 = 0,
+}
+
+/// Aggregate compression and synchronization statistics.
+@derive(std.Json, Eq, Show)
+pub struct MemoryStats {
+pub memory_count: i64,
+pub vocab_size: i64,
+pub vault_count: i64,
+pub total_raw_bytes: i64,
+pub total_encoded_bytes: i64,
+pub saved_percent: i64,
+pub vocab_epoch: i64,
+pub unsynced_count: i64,
+pub uncanonical_vocab_count: i64,
+}
+
+/// Runtime configuration resolved from environment variables or CLI flags.
+@derive(Eq, Show)
+pub struct Config {
+pub data_dir: str,
+pub memory_db_path: str,
+pub vault_db_path: str,
+pub firebase_project: Option<str> = .None,
+pub firebase_api_key: Option<str> = .None,
+pub firebase_token: Option<str> = .None,
+pub firebase_uid: Option<str> = .None,
+}
+
+/// Summary returned after running marrow sync (or memory_sync MCP tool).
+@derive(std.Json, Eq, Show)
+pub struct SyncReport {
+pub remote_vocab_pulled: i64,
+pub new_words_allocated: i64,
+pub local_codes_remapped: i64,
+pub local_memories_reencoded: i64,
+pub memories_pushed: i64,
+pub memories_pulled: i64,
+pub vault_entries_synced: i64,
+pub new_vocab_epoch: i64,
+pub retries: i64,
+}
+
+/// Remote canonical dictionary entry fetched from Firebase Firestore.
+@derive(std.Json, Eq, Show)
+pub struct RemoteVocabSnapshot {
+pub entries: Vec<VocabEntry>,
+pub epoch: i64,
+}
