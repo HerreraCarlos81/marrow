@@ -70,3 +70,81 @@ canonical.code_to_word.insert("2", "fast")
 canonical.word_to_code.insert("fast", "2")
 assert marrow.codec.decode(reformulated, canonical) == "agent blood fast"
 }
+
+test "mcp memory json omits internal encoding fields and keeps essential fields" {
+let vocab = marrow.types.VocabIndex.empty()
+let res = marrow.codec.encode(
+"User alice@example.org prefers blood",
+mut vocab,
+true,
+false,
+1700000000,
+)
+let decoded_text = marrow.codec.decode(res.encoded.clone(), vocab)
+let full = marrow.types.DecodedMemory {
+id: "m_1",
+r#namespace: "work",
+tags: "pref",
+text: decoded_text.clone(),
+encoded: res.encoded.clone(),
+raw_bytes: 36,
+encoded_bytes: res.encoded.len().to_i64(),
+vocab_epoch: 3,
+updated_at: 1700000000,
+score: 1.0,
+}
+
+let mcp_mem = marrow.types.McpMemory.from_decoded(full.clone())
+let json_str = std.json.encode(mcp_mem)
+let parsed = std.json.Value.parse(json_str.clone())?
+
+// Internal fields must be absent from MCP JSON output.
+assert parsed.get_view("encoded") is .None
+assert parsed.get_view("raw_bytes") is .None
+assert parsed.get_view("encoded_bytes") is .None
+assert parsed.get_view("vocab_epoch") is .None
+assert !json_str.contains("\"encoded\"")
+assert !json_str.contains("\"raw_bytes\"")
+assert !json_str.contains("\"encoded_bytes\"")
+assert !json_str.contains("\"vocab_epoch\"")
+
+// Essential agent-facing fields and vault placeholder must be present.
+let id_ok = match parsed.get_view("id") {
+.Some(v) => (v.as_str() ?? "") == "m_1"
+.None => false
+}
+let ns_ok = match parsed.get_view("namespace") {
+.Some(v) => (v.as_str() ?? "") == "work"
+.None => false
+}
+let tags_ok = match parsed.get_view("tags") {
+.Some(v) => (v.as_str() ?? "") == "pref"
+.None => false
+}
+let text_val = match parsed.get_view("text") {
+.Some(v) => v.as_str() ?? ""
+.None => ""
+}
+let ts_ok = match parsed.get_view("updated_at") {
+.Some(v) => (v.as_i64() ?? 0) == 1700000000
+.None => false
+}
+let score_ok = match parsed.get_view("score") {
+.Some(v) => v.is_number()
+.None => false
+}
+assert id_ok
+assert ns_ok
+assert tags_ok
+assert text_val == decoded_text
+assert text_val.contains("{{v:")
+assert !text_val.contains("alice@example.org")
+assert ts_ok
+assert score_ok
+
+// DecodedMemory still keeps internal metrics for CLI inspection.
+assert full.encoded == res.encoded
+assert full.raw_bytes == 36
+assert full.encoded_bytes == res.encoded.len().to_i64()
+assert full.vocab_epoch == 3
+}
