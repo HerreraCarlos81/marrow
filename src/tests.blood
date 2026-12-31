@@ -467,3 +467,55 @@ assert marrow.store.VaultStore.count()? == 2
 }
 }
 }
+
+test "classifier bug 6 end-to-end: searchable non-secrets vs isolated real secrets" {
+let vocab = marrow.types.VocabIndex.empty()
+let mem = marrow.codec.encode(
+"Projeto em /home/user/projeto/src/main.blood e C:\\Users\\dev\\marrow\\main.blood no repo https://github.com/HerreraCarlos81/marrow classe OAuth2AuthenticationProvider rode `blood check` e `marrow`",
+mut vocab,
+true,
+false,
+100,
+)
+assert mem.vault_entries.len() == 0
+
+let q_unix = marrow.codec.query_terms("/home/user/projeto/src/main.blood", vocab.clone())
+assert marrow.codec.weighted_match_score(mem.encoded.clone(), q_unix) == 1.0
+let q_win = marrow.codec.query_terms("C:\\Users\\dev\\marrow\\main.blood", vocab.clone())
+assert marrow.codec.weighted_match_score(mem.encoded.clone(), q_win) == 1.0
+let q_url = marrow.codec.query_terms("https://github.com/HerreraCarlos81/marrow", vocab.clone())
+assert marrow.codec.weighted_match_score(mem.encoded.clone(), q_url) == 1.0
+let q_camel = marrow.codec.query_terms("OAuth2AuthenticationProvider", vocab.clone())
+assert marrow.codec.weighted_match_score(mem.encoded.clone(), q_camel) == 1.0
+let q_code = marrow.codec.query_terms("blood check marrow", vocab.clone())
+assert marrow.codec.weighted_match_score(mem.encoded.clone(), q_code) == 3.0
+
+// Real secrets and PII remain isolated in vault and never enter vocab or encoded text.
+let sec_mem = marrow.codec.encode(
+"Auth Bearer tok_live_987654321 key sk-proj-9f8e7d6c5b4a password=MyPass123 senha: MinhaSenha99 db https://user:pass@db.local/app api https://api.example.com/v1?token=qtok999 email dev@marrow.dev cpf 123.456.789-01 pem -----BEGIN PRIVATE KEY-----\nMIIESecretBody123\n-----END PRIVATE KEY-----",
+mut vocab,
+true,
+false,
+101,
+)
+assert sec_mem.vault_entries.len() == 9
+let decoded = marrow.codec.decode(sec_mem.encoded.clone(), vocab.clone())
+assert decoded.contains("bearer {{v:")
+assert decoded.contains("senha {{v:")
+for leaked in [
+"tok_live_987654321",
+"sk-proj-9f8e7d6c5b4a",
+"mypass123",
+"minhasenha99",
+"user:pass",
+"qtok999",
+"dev@marrow.dev",
+"123.456.789-01",
+"miiesecretbody123",
+] {
+assert !decoded.contains(leaked)
+for v in sec_mem.new_vocab {
+assert !v.word.contains(leaked)
+}
+}
+}

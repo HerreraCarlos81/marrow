@@ -660,3 +660,21 @@ assert query_terms("nb", vocab.clone()).len() == 0
 let terms = query_terms("notebok notebok", vocab.clone())
 assert terms.len() == 1
 }
+
+test "inline code simple and spaced normalizes cleanly and stays searchable" {
+let vocab = marrow.types.VocabIndex.empty()
+let res = encode("Rode `cargo build` e `marrow` em `/home/user/projeto/src/main.blood`", mut vocab, true, false, 100)
+assert res.vault_entries.len() == 0
+let decoded = decode(res.encoded.clone(), vocab.clone())
+assert decoded.contains("cargo build")
+assert decoded.contains("marrow")
+assert decoded.contains("/home/user/projeto/src/main.blood")
+assert !decoded.contains("`")
+
+let t_cmd = query_terms("cargo build", vocab.clone())
+assert weighted_match_score(res.encoded.clone(), t_cmd) == 2.0
+let t_simple = query_terms("marrow", vocab.clone())
+assert weighted_match_score(res.encoded.clone(), t_simple) == 1.0
+let t_path = query_terms("/home/user/projeto/src/main.blood", vocab)
+assert weighted_match_score(res.encoded, t_path) == 1.0
+}
