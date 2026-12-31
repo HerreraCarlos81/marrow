@@ -82,29 +82,23 @@ if cont == 0x81 || cont == 0x82 { return "l" }
 ""
 }
 
-/// Compresses raw_text using the 3-stage Marrow pipeline:
-///   1. Extract non-convertible/sensitive tokens -> {{v:<id>}} placeholders.
-///   2. Normalize & optionally strip stopwords (EN + PT filler words).
-///   3. Replace each remaining word with its shortest Base62 code, allocating a
-///      new code whenever a previously unseen word arrives.
+/// Encodes pre-sanitized text (vault items already replaced by {{v:...}})
+/// against `vocab`, normalizing/stripping stopwords and allocating sequential
+/// Base62 codes for unseen words.
 ///
-/// Why keep a single space between Base62 tokens?
-/// Because codes are variable-length ("1" and "0" vs "10"). A single ASCII
-/// space (0x20) is unambiguous, grep-friendly, and keeps token lookup O(1) without
-/// prefix-tree rebalancing on every newly inserted word.
-pub fn encode(
-raw_text: str,
+/// Callers saving to SQLite should invoke this INSIDE the write transaction
+/// after loading `vocab` so `seq` allocation is serialized with persistence.
+pub fn encode_sanitized(
+sanitized_text: str,
 mut vocab: marrow.types.VocabIndex,
 strip_stopwords: bool,
 is_canonical: bool,
-now_ts: i64,
 ) -> EncodeOutput {
-let extracted = marrow.classifier.extract_vault_items(raw_text, now_ts)
 let codes: Vec<str> = []
 let new_vocab: Vec<marrow.types.VocabEntry> = []
 let canonical_flag: i64 = if is_canonical { 1 } else { 0 }
 
-for tok in extracted.sanitized_text.split_whitespace() {
+for tok in sanitized_text.split_whitespace() {
 // Vault placeholders are never looked up or inserted in the Base62 dictionary.
 if marrow.classifier.is_vault_placeholder(tok) {
 codes.push(tok.clone())
@@ -124,6 +118,9 @@ match vocab.word_to_code.get_cloned(word.clone()) {
 codes.push(existing_code.clone())
 }
 .None => {
+while vocab.code_to_word.get_view(marrow.base62.encode_u64(vocab.next_seq.to_u64())) is .Some(_) {
+vocab.next_seq = vocab.next_seq + 1
+}
 let seq = vocab.next_seq
 vocab.next_seq = seq + 1
 let code = marrow.base62.encode_u64(seq.to_u64())
@@ -143,6 +140,32 @@ codes.push(code)
 EncodeOutput {
 encoded: std.text.join(codes, " "),
 new_vocab,
+vault_entries: [],
+}
+}
+
+/// Compresses raw_text using the 3-stage Marrow pipeline:
+///   1. Extract non-convertible/sensitive tokens -> {{v:<id>}} placeholders.
+///   2. Normalize & optionally strip stopwords (EN + PT filler words).
+///   3. Replace each remaining word with its shortest Base62 code, allocating a
+///      new code whenever a previously unseen word arrives.
+///
+/// Why keep a single space between Base62 tokens?
+/// Because codes are variable-length ("1" and "0" vs "10"). A single ASCII
+/// space (0x20) is unambiguous, grep-friendly, and keeps token lookup O(1) without
+/// prefix-tree rebalancing on every newly inserted word.
+pub fn encode(
+raw_text: str,
+mut vocab: marrow.types.VocabIndex,
+strip_stopwords: bool,
+is_canonical: bool,
+now_ts: i64,
+) -> EncodeOutput {
+let extracted = marrow.classifier.extract_vault_items(raw_text, now_ts)
+let out = encode_sanitized(extracted.sanitized_text, mut vocab, strip_stopwords, is_canonical)
+EncodeOutput {
+encoded: out.encoded,
+new_vocab: out.new_vocab,
 vault_entries: extracted.entries,
 }
 }
