@@ -70,3 +70,60 @@ canonical.code_to_word.insert("2", "fast")
 canonical.word_to_code.insert("fast", "2")
 assert marrow.codec.decode(reformulated, canonical) == "agent blood fast"
 }
+
+test "known term morphology: notebook <-> notebooks ranks exact above plural" {
+let vocab = marrow.types.VocabIndex.empty()
+let exact_mem = marrow.codec.encode("notebook comprado ontem", mut vocab, true, false, 100)
+let plural_mem = marrow.codec.encode("notebooks em promocao", mut vocab, true, false, 101)
+let unrelated_mem = marrow.codec.encode("note rapido notebok", mut vocab, true, false, 102)
+
+// Singular query finds both, ranking exact (1.0) above plural (0.7), without fuzzy pollution.
+let sg_terms = marrow.codec.query_terms("notebook", vocab.clone())
+let s_exact = marrow.codec.weighted_match_score(exact_mem.encoded.clone(), sg_terms.clone())
+let s_plural = marrow.codec.weighted_match_score(plural_mem.encoded.clone(), sg_terms.clone())
+let s_unrel = marrow.codec.weighted_match_score(unrelated_mem.encoded.clone(), sg_terms)
+assert s_exact == 1.0
+assert s_plural == 0.7
+assert s_exact > s_plural
+assert s_unrel == 0.0
+
+// Plural query finds both in reverse, ranking exact plural (1.0) above singular (0.7).
+let pl_terms = marrow.codec.query_terms("notebooks", vocab.clone())
+let p_exact = marrow.codec.weighted_match_score(plural_mem.encoded.clone(), pl_terms.clone())
+let p_singular = marrow.codec.weighted_match_score(exact_mem.encoded.clone(), pl_terms.clone())
+let p_unrel = marrow.codec.weighted_match_score(unrelated_mem.encoded.clone(), pl_terms)
+assert p_exact == 1.0
+assert p_singular == 0.7
+assert p_exact > p_singular
+assert p_unrel == 0.0
+}
+
+test "known term morphology: PT memoria/memorias and weight hierarchy exact > morph > fuzzy" {
+let vocab = marrow.types.VocabIndex.empty()
+let mem_sg = marrow.codec.encode("memória principal salva", mut vocab, true, false, 100)
+let mem_pl = marrow.codec.encode("memórias sincronizadas", mut vocab, true, false, 101)
+let mem_alone = marrow.codec.encode("orcamento aprovado", mut vocab, true, false, 102)
+
+// PT singular <-> plural with accent folding.
+let q_sg = marrow.codec.query_terms("memoria", vocab.clone())
+let exact_score = marrow.codec.weighted_match_score(mem_sg.encoded.clone(), q_sg.clone())
+let morph_score = marrow.codec.weighted_match_score(mem_pl.encoded.clone(), q_sg)
+assert exact_score == 1.0
+assert morph_score == 0.7
+
+let q_pl = marrow.codec.query_terms("memórias", vocab.clone())
+assert marrow.codec.weighted_match_score(mem_pl.encoded.clone(), q_pl.clone()) == 1.0
+assert marrow.codec.weighted_match_score(mem_sg.encoded.clone(), q_pl) == 0.7
+
+// Known term without variant in vocab does not expand.
+let q_alone = marrow.codec.query_terms("orcamento", vocab.clone())
+assert q_alone.len() == 1
+assert q_alone[0].candidates.len() == 1
+assert q_alone[0].candidates[0].weight == 1.0
+
+// Unknown fuzzy remains unchanged (0.4 for distance-1 typo) and ranks below morph (0.7) and exact (1.0).
+let q_fuzzy = marrow.codec.query_terms("orcameto", vocab.clone())
+let fuzzy_score = marrow.codec.weighted_match_score(mem_alone.encoded, q_fuzzy)
+assert fuzzy_score == 0.4
+assert exact_score > morph_score && morph_score > fuzzy_score
+}
