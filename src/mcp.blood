@@ -32,6 +32,7 @@ pub fn serve_stdio()
 needs {
 std.sys.Stdio,
 std.sys.Clock,
+std.sys.Random,
 marrow.store.MemoryStore,
 marrow.store.VaultStore,
 marrow.sync.RemoteSync,
@@ -58,6 +59,7 @@ std.sys.Stdio.write_out("${reply}\n")?
 priv fn handle_message(raw: str) -> Option<str>
 needs {
 std.sys.Clock,
+std.sys.Random,
 marrow.store.MemoryStore,
 marrow.store.VaultStore,
 marrow.sync.RemoteSync,
@@ -118,6 +120,7 @@ match v.get_view(key) {
 priv fn dispatch_tool_call(params: Option<std.json.Value>) -> str
 needs {
 std.sys.Clock,
+std.sys.Random,
 marrow.store.MemoryStore,
 marrow.store.VaultStore,
 marrow.sync.RemoteSync,
@@ -142,7 +145,7 @@ let ns = arg_str(args.clone(), "namespace") ?? "default"
 let tags = arg_str(args.clone(), "tags") ?? ""
 let strip = arg_bool(args.clone(), "strip_stopwords") ?? true
 let now = std.sys.Clock.wall().ns / 1000000
-let id = "m_${marrow.base62.encode_u64(now.to_u64())}"
+let id = marrow.store.generate_memory_id(now)
 let saved = marrow.store.save(content, ns, tags, strip, id, now)?
 tool_text_ok(std.json.encode(saved))
 }

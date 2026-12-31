@@ -70,3 +70,322 @@ canonical.code_to_word.insert("2", "fast")
 canonical.word_to_code.insert("fast", "2")
 assert marrow.codec.decode(reformulated, canonical) == "agent blood fast"
 }
+
+priv fn run_concurrent_worker(
+mem_path: str,
+vault_path: str,
+prefix: str,
+unique_prefix: str,
+email: str,
+count: i64,
+same_ts: i64,
+barrier: std.sync.Barrier,
+) -> Result<Vec<marrow.types.DecodedMemory>, marrow.types.MarrowError>
+needs { std.sys.Clock, std.sys.Fs, std.sys.Random }
+{
+let _ = barrier.wait()
+try {
+provide {
+marrow.store.MemoryStore.Sqlite(mem_path),
+marrow.store.VaultStore.Sqlite(vault_path),
+} {
+let saved: Vec<marrow.types.DecodedMemory> = []
+let i: i64 = 0
+while i < count {
+let id = marrow.store.generate_memory_id(same_ts)
+let content = "${prefix} sharedterm common${i} ${unique_prefix}${i} ${email}"
+let m = marrow.store.save(content, "default", "", true, id, same_ts)?
+saved.push(m)
+i = i + 1
+}
+saved
+}
+}
+}
+
+test "rapid saves at identical timestamp produce unique m_ IDs with zero overwrite" {
+provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+provide {
+marrow.store.MemoryStore.Sqlite("/rapid_memory.db"),
+marrow.store.VaultStore.Sqlite("/rapid_vault.db"),
+} {
+marrow.store.MemoryStore.init()?
+marrow.store.VaultStore.init()?
+
+let same_ts: i64 = 1_767_222_685_000
+let count: i64 = 50
+let ids: Vec<str> = []
+let seen: Map<str, bool> = Map.new()
+
+let i: i64 = 0
+while i < count {
+let id = marrow.store.generate_memory_id(same_ts)
+assert id.starts_with("m_")
+assert !(seen.get_cloned(id.clone()) is .Some(_))
+seen.insert(id.clone(), true)
+
+let saved = marrow.store.save(
+"rapid${i} sharedalpha payload${i}",
+"default",
+"",
+true,
+id.clone(),
+same_ts,
+)?
+assert saved.id == id
+ids.push(id)
+i = i + 1
+}
+
+let all = marrow.store.MemoryStore.list_memories(.None, 100)?
+assert all.len() == count.to_u64()
+
+let vocab = marrow.store.MemoryStore.load_vocab()?
+let j: i64 = 0
+while j < count {
+let id = ids[j.to_u64()].clone()
+let rec = marrow.store.MemoryStore.get_memory(id)?
+assert rec is .Some(_)
+if rec is .Some(m) {
+assert marrow.codec.decode(m.encoded, vocab.clone()) == "rapid${j} sharedalpha payload${j}"
+}
+j = j + 1
+}
+}
+}
+}
+
+test "duplicate memory id refuses overwrite and rolls back orphan vocab" {
+provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+provide {
+marrow.store.MemoryStore.Sqlite("/dup_memory.db"),
+marrow.store.VaultStore.Sqlite("/dup_vault.db"),
+} {
+marrow.store.MemoryStore.init()?
+marrow.store.VaultStore.init()?
+
+let fixed_id = "m_fixed_collision_id"
+let _ = marrow.store.save("firstword keptword", "default", "", true, fixed_id.clone(), 1000)?
+
+let second = try {
+marrow.store.save("secondword orphanword", "default", "", true, fixed_id.clone(), 1000)?
+}
+assert second.is_err()
+
+let all = marrow.store.MemoryStore.list_memories(.None, 10)?
+assert all.len() == 1
+
+let vocab = marrow.store.MemoryStore.load_vocab()?
+let rec = marrow.store.MemoryStore.get_memory(fixed_id)?
+assert rec is .Some(_)
+if rec is .Some(m) {
+assert marrow.codec.decode(m.encoded, vocab.clone()) == "firstword keptword"
+}
+
+// Orphan words from the rolled-back duplicate save must not persist in vocab.
+assert vocab.word_to_code.get_cloned("firstword") is .Some(_)
+assert vocab.word_to_code.get_cloned("keptword") is .Some(_)
+assert vocab.word_to_code.get_cloned("secondword") is .None
+assert vocab.word_to_code.get_cloned("orphanword") is .None
+}
+}
+}
+
+test "sqlite opens memory and vault databases with WAL and busy_timeout" {
+provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+provide {
+marrow.store.MemoryStore.Sqlite("/wal_memory.db"),
+marrow.store.VaultStore.Sqlite("/wal_vault.db"),
+} {
+marrow.store.MemoryStore.init()?
+marrow.store.VaultStore.init()?
+}
+
+provide { sql.sqlite.Open("/wal_memory.db", busy_ms: marrow.store.SQLITE_BUSY_TIMEOUT_MS) } {
+assert sql.sqlite.Sqlite.pragma_str("journal_mode")? == "wal"
+assert sql.sqlite.Sqlite.pragma_i64("busy_timeout")? == 5_000
+}
+
+provide { sql.sqlite.Open("/wal_vault.db", busy_ms: marrow.store.SQLITE_BUSY_TIMEOUT_MS) } {
+assert sql.sqlite.Sqlite.pragma_str("journal_mode")? == "wal"
+assert sql.sqlite.Sqlite.pragma_i64("busy_timeout")? == 5_000
+}
+
+// Existing pre-fix database in rollback (DELETE) journal mode upgrades cleanly
+// to WAL and remains readable without format breakage.
+provide { sql.sqlite.Open("/legacy_memory.db", busy_ms: marrow.store.SQLITE_BUSY_TIMEOUT_MS) } {
+sql.sqlite.Sqlite.pragma_exec("journal_mode = DELETE")?
+sql.exec_script(r#"
+CREATE TABLE vocab (code TEXT PRIMARY KEY, word TEXT UNIQUE NOT NULL, seq INTEGER UNIQUE NOT NULL, is_canonical INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE memories (id TEXT PRIMARY KEY, namespace TEXT NOT NULL, tags TEXT NOT NULL, encoded TEXT NOT NULL, raw_bytes INTEGER NOT NULL, encoded_bytes INTEGER NOT NULL, vocab_epoch INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL, synced INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+INSERT INTO meta(key, value) VALUES('vocab_epoch', '0');
+INSERT INTO vocab(code, word, seq, is_canonical) VALUES('0', 'legacyword', 0, 0);
+INSERT INTO memories(id, namespace, tags, encoded, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced) VALUES('m_legacy1', 'default', '', '0', 10, 1, 0, 100, 0);
+"#)?
+assert sql.sqlite.Sqlite.pragma_str("journal_mode")? == "delete"
+}
+
+provide {
+marrow.store.MemoryStore.Sqlite("/legacy_memory.db"),
+marrow.store.VaultStore.Sqlite("/legacy_vault.db"),
+} {
+marrow.store.MemoryStore.init()?
+marrow.store.VaultStore.init()?
+let new_id = marrow.store.generate_memory_id(200)
+let _ = marrow.store.save("legacyword freshword", "default", "", true, new_id.clone(), 200)?
+
+let vocab = marrow.store.MemoryStore.load_vocab()?
+let old_rec = marrow.store.MemoryStore.get_memory("m_legacy1")?
+assert old_rec is .Some(_)
+if old_rec is .Some(m) {
+assert marrow.codec.decode(m.encoded, vocab.clone()) == "legacyword"
+}
+let new_rec = marrow.store.MemoryStore.get_memory(new_id)?
+assert new_rec is .Some(_)
+if new_rec is .Some(m) {
+assert marrow.codec.decode(m.encoded, vocab.clone()) == "legacyword freshword"
+}
+}
+
+provide { sql.sqlite.Open("/legacy_memory.db", busy_ms: marrow.store.SQLITE_BUSY_TIMEOUT_MS) } {
+assert sql.sqlite.Sqlite.pragma_str("journal_mode")? == "wal"
+assert sql.sqlite.Sqlite.pragma_i64("busy_timeout")? == 5_000
+}
+}
+}
+
+test "concurrent writers share memory and vault databases without corruption or duplicate seq" {
+if std.os.target() is .Wasm { return }
+
+provide {
+std.sys.Clock.Fixed,
+std.sys.Random.Live,
+std.sys.MemFs,
+std.tasks.Tasks = std.tasks.PoolTasks,
+} {
+let mem_path = "/conc_memory.db"
+let vault_path = "/conc_vault.db"
+let same_ts: i64 = 1_767_222_685_000
+let per_worker: i64 = 20
+
+provide {
+marrow.store.MemoryStore.Sqlite(mem_path.clone()),
+marrow.store.VaultStore.Sqlite(vault_path.clone()),
+} {
+marrow.store.MemoryStore.init()?
+marrow.store.VaultStore.init()?
+}
+
+let start = std.sync.Barrier.new(2)
+let out0: Result<Vec<marrow.types.DecodedMemory>, marrow.types.MarrowError> = .Err(marrow.types.MarrowError.Storage { message: "not run" })
+let out1: Result<Vec<marrow.types.DecodedMemory>, marrow.types.MarrowError> = .Err(marrow.types.MarrowError.Storage { message: "not run" })
+
+scope {
+let t0 = fork {
+run_concurrent_worker(
+mem_path.clone(),
+vault_path.clone(),
+"workerzero",
+"zunique",
+"dev0@example.com",
+per_worker,
+same_ts,
+start,
+)
+}
+let t1 = fork {
+run_concurrent_worker(
+mem_path.clone(),
+vault_path.clone(),
+"workerone",
+"ounique",
+"dev1@example.com",
+per_worker,
+same_ts,
+start,
+)
+}
+out0 = match std.tasks.Task.join(move t0) {
+.Ok(r) => r,
+.Err(_) => .Err(marrow.types.MarrowError.Storage { message: "worker 0 panicked" }),
+}
+out1 = match std.tasks.Task.join(move t1) {
+.Ok(r) => r,
+.Err(_) => .Err(marrow.types.MarrowError.Storage { message: "worker 1 panicked" }),
+}
+}
+
+let saved0: Vec<marrow.types.DecodedMemory> = match out0 {
+.Ok(v) => v,
+.Err(_) => {
+assert false
+[]
+}
+}
+let saved1: Vec<marrow.types.DecodedMemory> = match out1 {
+.Ok(v) => v,
+.Err(_) => {
+assert false
+[]
+}
+}
+assert saved0.len() == per_worker.to_u64()
+assert saved1.len() == per_worker.to_u64()
+
+provide {
+marrow.store.MemoryStore.Sqlite(mem_path),
+marrow.store.VaultStore.Sqlite(vault_path),
+} {
+let all_memories = marrow.store.MemoryStore.list_memories(.None, 200)?
+assert all_memories.len() == (per_worker * 2).to_u64()
+
+// Verify all IDs across both workers are strictly unique and use the m_ prefix.
+let seen_ids: Map<str, bool> = Map.new()
+for m in all_memories {
+assert m.id.starts_with("m_")
+assert !(seen_ids.get_cloned(m.id.clone()) is .Some(_))
+seen_ids.insert(m.id.clone(), true)
+}
+
+// Verify vocab table has strictly unique, contiguous seqs and valid Base62 bijection.
+let vocab_rows = marrow.store.MemoryStore.list_vocab()?
+let seen_words: Map<str, bool> = Map.new()
+let seen_codes: Map<str, bool> = Map.new()
+let expected_seq: i64 = 0
+for v in vocab_rows {
+assert v.seq == expected_seq
+assert v.code == marrow.base62.encode_u64(v.seq.to_u64())
+assert !(seen_words.get_cloned(v.word.clone()) is .Some(_))
+assert !(seen_codes.get_cloned(v.code.clone()) is .Some(_))
+seen_words.insert(v.word.clone(), true)
+seen_codes.insert(v.code.clone(), true)
+expected_seq = expected_seq + 1
+}
+
+// Verify every memory from both workers decodes back to its exact content without corruption.
+let vocab = marrow.store.MemoryStore.load_vocab()?
+let i: i64 = 0
+while i < per_worker {
+let id0 = saved0[i.to_u64()].id.clone()
+let rec0 = marrow.store.MemoryStore.get_memory(id0)?
+assert rec0 is .Some(_)
+if rec0 is .Some(m) {
+let decoded = marrow.codec.decode(m.encoded, vocab.clone())
+assert decoded.starts_with("workerzero sharedterm common${i} zunique${i} {{v:")
+}
+
+let id1 = saved1[i.to_u64()].id.clone()
+let rec1 = marrow.store.MemoryStore.get_memory(id1)?
+assert rec1 is .Some(_)
+if rec1 is .Some(m) {
+let decoded = marrow.codec.decode(m.encoded, vocab.clone())
+assert decoded.starts_with("workerone sharedterm common${i} ounique${i} {{v:")
+}
+i = i + 1
+}
+
+assert marrow.store.VaultStore.count()? == 2
+}
+}
+}
