@@ -86,8 +86,8 @@ pub updated_at: i64 = 0,
 pub synced: i64 = 0,
 }
 
-/// Human/LLM-readable memory returned by CLI and MCP tools.
-/// By default, vault references remain redacted as {{v:<id>}}.
+/// Human/LLM-readable memory with internal encoding metadata, returned by store
+/// operations for CLI inspection. By default, vault references remain redacted as {{v:<id>}}.
 @derive(std.Json, Eq, Show)
 pub struct DecodedMemory {
 pub id: str,
@@ -103,6 +103,34 @@ pub updated_at: i64,
 /// match 1.0, fuzzy expansion less; see codec.query_terms). 0 outside
 /// search results (save/list). Higher is a better match.
 pub score: f64 = 0.0,
+}
+
+/// Compact agent-facing memory returned by MCP tools (memory_save, memory_search,
+/// memory_list). Omits internal encoding/storage fields (encoded, raw_bytes,
+/// encoded_bytes, vocab_epoch) to avoid wasting context tokens. Vault references
+/// remain redacted as {{v:<id>}}.
+@derive(std.Json, Eq, Show)
+pub struct McpMemory {
+pub id: str,
+pub r#namespace: str,
+pub tags: str,
+pub text: str,
+pub updated_at: i64,
+/// Search relevance: summed best weight per distinct query term (exact
+/// match 1.0, fuzzy expansion less; see codec.query_terms). 0 outside
+/// search results (save/list). Higher is a better match.
+pub score: f64 = 0.0,
+}
+
+pub fn McpMemory.from_decoded(m: DecodedMemory) -> McpMemory {
+McpMemory {
+id: m.id.clone(),
+r#namespace: m.r#namespace.clone(),
+tags: m.tags.clone(),
+text: m.text.clone(),
+updated_at: m.updated_at,
+score: m.score,
+}
 }
 
 /// Non-convertible or sensitive item stored exclusively in vault.db.

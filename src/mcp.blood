@@ -144,31 +144,31 @@ let strip = arg_bool(args.clone(), "strip_stopwords") ?? true
 let now = std.sys.Clock.wall().ns / 1000000
 let id = "m_${marrow.base62.encode_u64(now.to_u64())}"
 let saved = marrow.store.save(content, ns, tags, strip, id, now)?
-tool_text_ok(std.json.encode(saved))
+tool_text_ok(std.json.encode(marrow.types.McpMemory.from_decoded(saved)))
 }
 "memory_search" => {
 let query = arg_str(args.clone(), "query") ?? ""
 let ns = arg_str(args.clone(), "namespace")
 let limit = arg_i64(args.clone(), "limit") ?? 10
 let found = marrow.store.search(query, ns, limit)?
-tool_text_ok(std.json.encode(found))
+let out: Vec<marrow.types.McpMemory> = []
+for m in found {
+out.push(marrow.types.McpMemory.from_decoded(m))
+}
+tool_text_ok(std.json.encode(out))
 }
 "memory_list" => {
 let ns = arg_str(args.clone(), "namespace")
 let limit = arg_i64(args.clone(), "limit") ?? 20
 let vocab = marrow.store.MemoryStore.load_vocab()?
 let rows = marrow.store.MemoryStore.list_memories(ns, limit)?
-let out: Vec<marrow.types.DecodedMemory> = []
+let out: Vec<marrow.types.McpMemory> = []
 for m in rows {
-out.push(marrow.types.DecodedMemory {
+out.push(marrow.types.McpMemory {
 id: m.id.clone(),
 r#namespace: m.r#namespace.clone(),
 tags: m.tags.clone(),
 text: marrow.codec.decode(m.encoded.clone(), vocab.clone()),
-encoded: m.encoded.clone(),
-raw_bytes: m.raw_bytes,
-encoded_bytes: m.encoded_bytes,
-vocab_epoch: m.vocab_epoch,
 updated_at: m.updated_at,
 score: 0.0,
 })
@@ -271,4 +271,107 @@ ctl.push_str("y")
 assert escape_str(ctl.into_str_lossy()) == "x\\u0001\\u001fy"
 assert !escape_str("line1\nline2\r\n").contains("\n")
 assert escape_str("memória ok") == "memória ok"
+}
+
+priv fn extract_mcp_tool_text(reply: Option<str>) -> str {
+let raw = reply ?? ""
+let rpc = std.json.Value.parse(raw) ?? std.json.Value.Null
+let res = rpc.get("result") ?? std.json.Value.Null
+let is_err = match res.get_view("isError") {
+.Some(v) => v.as_bool() ?? true
+.None => true
+}
+assert !is_err
+let content = res.get("content") ?? std.json.Value.Null
+let first = content.at(0) ?? std.json.Value.Null
+match first.get_view("text") {
+.Some(v) => v.as_str() ?? ""
+.None => ""
+}
+}
+
+priv fn assert_no_internal_mcp_fields(obj: std.json.Value, raw_payload: str) {
+assert obj.get_view("encoded") is .None
+assert obj.get_view("raw_bytes") is .None
+assert obj.get_view("encoded_bytes") is .None
+assert obj.get_view("vocab_epoch") is .None
+assert !raw_payload.contains("\"encoded\"")
+assert !raw_payload.contains("\"raw_bytes\"")
+assert !raw_payload.contains("\"encoded_bytes\"")
+assert !raw_payload.contains("\"vocab_epoch\"")
+}
+
+test "mcp memory tools omit internal encoding fields and keep essential fields" {
+provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Fixed } {
+provide {
+marrow.store.MemoryStore.Sqlite("/mem.db"),
+marrow.store.VaultStore.Sqlite("/vault.db"),
+marrow.sync.RemoteSync.Noop,
+} {
+marrow.store.MemoryStore.init()?
+marrow.store.VaultStore.init()?
+std.sys.Clock.Test.advance(std.time.nanos(1700000000000000000))
+
+// 1. memory_save
+let save_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_save\",\"arguments\":{\"content\":\"Agent prefers Blood with secret sk-proj-SecretToken123456\",\"namespace\":\"proj\",\"tags\":\"lang,pref\"}}}"
+let save_payload = extract_mcp_tool_text(handle_message(save_req))
+let saved_obj = std.json.Value.parse(save_payload.clone())?
+assert_no_internal_mcp_fields(saved_obj.clone(), save_payload.clone())
+let saved_id = arg_str(saved_obj.clone(), "id") ?? ""
+assert saved_id.starts_with("m_")
+assert (arg_str(saved_obj.clone(), "namespace") ?? "") == "proj"
+assert (arg_str(saved_obj.clone(), "tags") ?? "") == "lang,pref"
+let saved_text = arg_str(saved_obj.clone(), "text") ?? ""
+assert saved_text.contains("blood")
+assert saved_text.contains("{{v:")
+assert !saved_text.contains("sk-proj-SecretToken123456")
+let saved_ts = arg_i64(saved_obj.clone(), "updated_at") ?? 0
+assert saved_ts > 0
+assert saved_obj.get_view("score") is .Some(_)
+
+// 2. memory_search
+let search_req = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_search\",\"arguments\":{\"query\":\"blood\",\"namespace\":\"proj\",\"limit\":5}}}"
+let search_payload = extract_mcp_tool_text(handle_message(search_req))
+let search_arr = std.json.Value.parse(search_payload.clone())?
+assert search_arr.len() == 1
+let hit = search_arr.at(0)?
+assert_no_internal_mcp_fields(hit.clone(), search_payload.clone())
+assert (arg_str(hit.clone(), "id") ?? "") == saved_id
+assert (arg_str(hit.clone(), "namespace") ?? "") == "proj"
+assert (arg_str(hit.clone(), "tags") ?? "") == "lang,pref"
+let hit_text = arg_str(hit.clone(), "text") ?? ""
+assert hit_text.contains("blood")
+assert hit_text.contains("{{v:")
+assert (arg_i64(hit.clone(), "updated_at") ?? 0) == saved_ts
+let hit_score = match hit.get_view("score") {
+.Some(v) => v.is_number()
+.None => false
+}
+assert hit_score
+
+// 3. memory_list
+let list_req = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_list\",\"arguments\":{\"namespace\":\"proj\",\"limit\":10}}}"
+let list_payload = extract_mcp_tool_text(handle_message(list_req))
+let list_arr = std.json.Value.parse(list_payload.clone())?
+assert list_arr.len() == 1
+let listed = list_arr.at(0)?
+assert_no_internal_mcp_fields(listed.clone(), list_payload.clone())
+assert (arg_str(listed.clone(), "id") ?? "") == saved_id
+assert (arg_str(listed.clone(), "namespace") ?? "") == "proj"
+assert (arg_str(listed.clone(), "tags") ?? "") == "lang,pref"
+let listed_text = arg_str(listed.clone(), "text") ?? ""
+assert listed_text.contains("blood")
+assert listed_text.contains("{{v:")
+assert (arg_i64(listed.clone(), "updated_at") ?? 0) == saved_ts
+assert listed.get_view("score") is .Some(_)
+
+// 4. memory_delete
+let del_req = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_delete\",\"arguments\":{\"id\":\"${saved_id}\"}}}"
+let del_payload = extract_mcp_tool_text(handle_message(del_req))
+let del_obj = std.json.Value.parse(del_payload.clone())?
+assert_no_internal_mcp_fields(del_obj.clone(), del_payload.clone())
+assert (arg_str(del_obj.clone(), "id") ?? "") == saved_id
+assert (arg_bool(del_obj.clone(), "deleted") ?? false) == true
+}
+}
 }
