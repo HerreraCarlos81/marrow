@@ -254,23 +254,67 @@ out.push_byte(b)
 out.into_str_lossy()
 }
 
-pub layer RemoteSync.Firestore(cfg: FirestoreConfig): RemoteSync needs { http.Client } {
-fn pull_vocab() -> marrow.types.RemoteVocabSnapshot fails { marrow.types.MarrowError } {
-let url = "${cfg.base_url}/v1/${doc_root(cfg.clone())}/marrow_vocab_words?pageSize=1000"
+/// Firestore list endpoints return at most pageSize documents plus a nextPageToken.
+/// Builds the URL for the next page; an empty token means the first page.
+priv fn firestore_page_url(base: str, page_token: str) -> str {
+if page_token == "" { return base.clone() }
+"${base}&pageToken=${url_encode(page_token)}"
+}
+
+/// Pagination ends when Firestore omits nextPageToken (decoded as "").
+priv fn has_next_page(page_token: str) -> bool {
+page_token != ""
+}
+
+/// Clear error for 401/403: Firebase ID tokens expire after ~1h and are not refreshed automatically.
+priv fn firestore_auth_error_message(op: str, status: str) -> str {
+"Firestore ${op} HTTP ${status}: authentication rejected; the Firebase ID token has probably expired (tokens last ~1h). Set a fresh MARROW_FIREBASE_TOKEN and re-run sync."
+}
+
+/// GET one Firestore list page and return its body. 404 (collection absent) yields "{}",
+/// which parses as an empty final page.
+priv fn firestore_get_page(cfg: FirestoreConfig, url: str, op: str) -> str
+needs { http.Client }
+fails { marrow.types.MarrowError }
+{
 let resp = try {
 http.Client.get(url, headers: [("Authorization", "Bearer ${cfg.bearer_token}")])?
 } catch { e =>
-fail marrow.types.MarrowError.Sync { message: "Firestore pull_vocab failed: $e" }
+fail marrow.types.MarrowError.Sync { message: "Firestore ${op} failed: $e" }
 }
-
-if resp.status == 404 {
-return marrow.types.RemoteVocabSnapshot { entries: [], epoch: 0 }
+if resp.status == 401 || resp.status == 403 {
+fail marrow.types.MarrowError.Sync { message: firestore_auth_error_message(op.clone(), "${resp.status}") }
 }
+if resp.status == 404 { return "{}" }
 if resp.status >= 400 {
-fail marrow.types.MarrowError.Sync { message: "Firestore HTTP ${resp.status}: ${std.text.from_utf8_lossy(resp.body)}" }
+fail marrow.types.MarrowError.Sync { message: "Firestore ${op} HTTP ${resp.status}: ${std.text.from_utf8_lossy(resp.body)}" }
+}
+std.text.from_utf8_lossy(resp.body)
 }
 
-parse_firestore_vocab_list(std.text.from_utf8_lossy(resp.body))?
+/// Appends a vocab page to the accumulated snapshot; epoch = max seq across ALL pages.
+priv fn merge_vocab_page(acc: marrow.types.RemoteVocabSnapshot, page: marrow.types.RemoteVocabSnapshot) -> marrow.types.RemoteVocabSnapshot {
+let entries = acc.entries.clone()
+for e in page.entries { entries.push(e.clone()) }
+let epoch = acc.epoch
+if page.epoch > epoch { epoch = page.epoch }
+marrow.types.RemoteVocabSnapshot { entries, epoch }
+}
+
+pub layer RemoteSync.Firestore(cfg: FirestoreConfig): RemoteSync needs { http.Client } {
+fn pull_vocab() -> marrow.types.RemoteVocabSnapshot fails { marrow.types.MarrowError } {
+let base = "${cfg.base_url}/v1/${doc_root(cfg.clone())}/marrow_vocab_words?pageSize=1000"
+let acc = marrow.types.RemoteVocabSnapshot { entries: [], epoch: 0 }
+let token = ""
+let more = true
+while more {
+let body = firestore_get_page(cfg.clone(), firestore_page_url(base.clone(), token.clone()), "pull_vocab")?
+let page = parse_firestore_vocab_page(body)?
+acc = merge_vocab_page(acc, page.snapshot.clone())
+token = page.next_page_token.clone()
+more = has_next_page(token.clone())
+}
+acc
 }
 
 fn allocate_word(entry: marrow.types.VocabEntry) fails { marrow.types.MarrowError } {
@@ -296,6 +340,10 @@ http.Client.post(url, http.ClientBody.Json { data: body }, headers: [
 ])?
 } catch { e =>
 fail marrow.types.MarrowError.Sync { message: "Firestore allocate_word failed: $e" }
+}
+
+if resp.status == 401 || resp.status == 403 {
+fail marrow.types.MarrowError.Sync { message: firestore_auth_error_message("allocate_word", "${resp.status}") }
 }
 
 if resp.status == 400 || resp.status == 409 || resp.status == 412 {
@@ -328,23 +376,27 @@ http.Client.patch(url, http.ClientBody.Json { data: body }, headers: [
 } catch { e =>
 fail marrow.types.MarrowError.Sync { message: "Firestore push_memory failed: $e" }
 }
+if resp.status == 401 || resp.status == 403 {
+fail marrow.types.MarrowError.Sync { message: firestore_auth_error_message("push_memory", "${resp.status}") }
+}
 if resp.status >= 400 {
 fail marrow.types.MarrowError.Sync { message: "Firestore push HTTP ${resp.status}: ${std.text.from_utf8_lossy(resp.body)}" }
 }
 }
 
 fn pull_memories() -> Vec<marrow.types.MemoryRecord> fails { marrow.types.MarrowError } {
-let url = "${cfg.base_url}/v1/${doc_root(cfg.clone())}/marrow_memories?pageSize=1000"
-let resp = try {
-http.Client.get(url, headers: [("Authorization", "Bearer ${cfg.bearer_token}")])?
-} catch { e =>
-fail marrow.types.MarrowError.Sync { message: "Firestore pull_memories failed: $e" }
+let base = "${cfg.base_url}/v1/${doc_root(cfg.clone())}/marrow_memories?pageSize=1000"
+let out: Vec<marrow.types.MemoryRecord> = []
+let token = ""
+let more = true
+while more {
+let body = firestore_get_page(cfg.clone(), firestore_page_url(base.clone(), token.clone()), "pull_memories")?
+let page = parse_firestore_memory_page(body)?
+for r in page.records { out.push(r.clone()) }
+token = page.next_page_token.clone()
+more = has_next_page(token.clone())
 }
-if resp.status == 404 { return [] }
-if resp.status >= 400 {
-fail marrow.types.MarrowError.Sync { message: "Firestore pull HTTP ${resp.status}: ${std.text.from_utf8_lossy(resp.body)}" }
-}
-parse_firestore_memory_list(std.text.from_utf8_lossy(resp.body))?
+out
 }
 
 fn push_vault_entry(entry: marrow.types.VaultEntry) fails { marrow.types.MarrowError } {
@@ -364,23 +416,27 @@ http.Client.patch(url, http.ClientBody.Json { data: body }, headers: [
 } catch { e =>
 fail marrow.types.MarrowError.Sync { message: "Firestore push_vault_entry failed: $e" }
 }
+if resp.status == 401 || resp.status == 403 {
+fail marrow.types.MarrowError.Sync { message: firestore_auth_error_message("push_vault_entry", "${resp.status}") }
+}
 if resp.status >= 400 {
 fail marrow.types.MarrowError.Sync { message: "Firestore vault push HTTP ${resp.status}: ${std.text.from_utf8_lossy(resp.body)}" }
 }
 }
 
 fn pull_vault_entries() -> Vec<marrow.types.VaultEntry> fails { marrow.types.MarrowError } {
-let url = "${cfg.base_url}/v1/${doc_root(cfg.clone())}/marrow_vault?pageSize=1000"
-let resp = try {
-http.Client.get(url, headers: [("Authorization", "Bearer ${cfg.bearer_token}")])?
-} catch { e =>
-fail marrow.types.MarrowError.Sync { message: "Firestore pull_vault_entries failed: $e" }
+let base = "${cfg.base_url}/v1/${doc_root(cfg.clone())}/marrow_vault?pageSize=1000"
+let out: Vec<marrow.types.VaultEntry> = []
+let token = ""
+let more = true
+while more {
+let body = firestore_get_page(cfg.clone(), firestore_page_url(base.clone(), token.clone()), "pull_vault_entries")?
+let page = parse_firestore_vault_page(body)?
+for v in page.entries { out.push(v.clone()) }
+token = page.next_page_token.clone()
+more = has_next_page(token.clone())
 }
-if resp.status == 404 { return [] }
-if resp.status >= 400 {
-fail marrow.types.MarrowError.Sync { message: "Firestore vault pull HTTP ${resp.status}: ${std.text.from_utf8_lossy(resp.body)}" }
-}
-parse_firestore_vault_list(std.text.from_utf8_lossy(resp.body))?
+out
 }
 }
 
@@ -405,7 +461,7 @@ pub seq: FsInt,
 priv struct FsVocabDoc { pub fields: FsVocabFields }
 
 @derive(std.Json)
-priv struct FsVocabList { pub documents: Vec<FsVocabDoc> = [] }
+priv struct FsVocabList { pub documents: Vec<FsVocabDoc> = [], pub nextPageToken: str = "" }
 
 @derive(std.Json)
 priv struct FsMemoryFields {
@@ -423,7 +479,7 @@ pub updated_at: FsInt,
 priv struct FsMemoryDoc { pub fields: FsMemoryFields }
 
 @derive(std.Json)
-priv struct FsMemoryList { pub documents: Vec<FsMemoryDoc> = [] }
+priv struct FsMemoryList { pub documents: Vec<FsMemoryDoc> = [], pub nextPageToken: str = "" }
 
 @derive(std.Json)
 priv struct FsVaultFields {
@@ -437,9 +493,13 @@ pub created_at: FsInt,
 priv struct FsVaultDoc { pub fields: FsVaultFields }
 
 @derive(std.Json)
-priv struct FsVaultList { pub documents: Vec<FsVaultDoc> = [] }
+priv struct FsVaultList { pub documents: Vec<FsVaultDoc> = [], pub nextPageToken: str = "" }
 
-priv fn parse_firestore_vocab_list(body: str) -> marrow.types.RemoteVocabSnapshot fails { marrow.types.MarrowError } {
+priv struct FsVocabPage { pub snapshot: marrow.types.RemoteVocabSnapshot, pub next_page_token: str }
+priv struct FsMemoryPage { pub records: Vec<marrow.types.MemoryRecord>, pub next_page_token: str }
+priv struct FsVaultPage { pub entries: Vec<marrow.types.VaultEntry>, pub next_page_token: str }
+
+priv fn parse_firestore_vocab_page(body: str) -> FsVocabPage fails { marrow.types.MarrowError } {
 let parsed = try { std.json.decode<FsVocabList>(body)? } catch { e =>
 fail marrow.types.MarrowError.Serialization { message: "Invalid Firestore vocab JSON: $e" }
 }
@@ -455,10 +515,13 @@ seq,
 is_canonical: 1,
 })
 }
-marrow.types.RemoteVocabSnapshot { entries, epoch: max_seq }
+FsVocabPage {
+snapshot: marrow.types.RemoteVocabSnapshot { entries, epoch: max_seq },
+next_page_token: parsed.nextPageToken.clone(),
+}
 }
 
-priv fn parse_firestore_memory_list(body: str) -> Vec<marrow.types.MemoryRecord> fails { marrow.types.MarrowError } {
+priv fn parse_firestore_memory_page(body: str) -> FsMemoryPage fails { marrow.types.MarrowError } {
 let parsed = try { std.json.decode<FsMemoryList>(body)? } catch { e =>
 fail marrow.types.MarrowError.Serialization { message: "Invalid Firestore memory JSON: $e" }
 }
@@ -476,10 +539,10 @@ updated_at: std.num.parse_i64(d.fields.updated_at.integerValue) ?? 0,
 synced: 1,
 })
 }
-out
+FsMemoryPage { records: out, next_page_token: parsed.nextPageToken.clone() }
 }
 
-priv fn parse_firestore_vault_list(body: str) -> Vec<marrow.types.VaultEntry> fails { marrow.types.MarrowError } {
+priv fn parse_firestore_vault_page(body: str) -> FsVaultPage fails { marrow.types.MarrowError } {
 let parsed = try { std.json.decode<FsVaultList>(body)? } catch { e =>
 fail marrow.types.MarrowError.Serialization { message: "Invalid Firestore vault JSON: $e" }
 }
@@ -492,7 +555,45 @@ value: d.fields.value.stringValue.clone(),
 created_at: std.num.parse_i64(d.fields.created_at.integerValue) ?? 0,
 })
 }
-out
+FsVaultPage { entries: out, next_page_token: parsed.nextPageToken.clone() }
+}
+
+test "firestore page url escapes token and pagination ends without token" {
+let base = "https://fs.test/v1/users/u/marrow_memories?pageSize=1000"
+assert firestore_page_url(base.clone(), "") == base
+assert firestore_page_url(base.clone(), "ab/c+d=e f") == "${base}&pageToken=ab%2Fc%2Bd%3De%20f"
+assert has_next_page("T1")
+assert !has_next_page("")
+}
+
+test "firestore vocab pages parse nextPageToken and epoch spans all pages" {
+let p1 = parse_firestore_vocab_page("{\"documents\":[{\"fields\":{\"word\":{\"stringValue\":\"alpha\"},\"code\":{\"stringValue\":\"7\"},\"seq\":{\"integerValue\":\"7\"}}}],\"nextPageToken\":\"T1\"}")?
+assert p1.next_page_token == "T1"
+let p2 = parse_firestore_vocab_page("{\"documents\":[{\"fields\":{\"word\":{\"stringValue\":\"beta\"},\"code\":{\"stringValue\":\"3\"},\"seq\":{\"integerValue\":\"3\"}}}]}")?
+assert p2.next_page_token == ""
+assert !has_next_page(p2.next_page_token.clone())
+let acc = merge_vocab_page(marrow.types.RemoteVocabSnapshot { entries: [], epoch: 0 }, p1.snapshot.clone())
+acc = merge_vocab_page(acc, p2.snapshot.clone())
+assert acc.entries.len() == 2
+assert acc.epoch == 7
+let empty = parse_firestore_vocab_page("{}")?
+assert empty.snapshot.entries.len() == 0
+assert empty.next_page_token == ""
+}
+
+test "firestore memory and vault pages parse nextPageToken" {
+let m = parse_firestore_memory_page("{\"documents\":[{\"fields\":{\"id\":{\"stringValue\":\"m1\"},\"namespace\":{\"stringValue\":\"ns\"},\"tags\":{\"stringValue\":\"\"},\"encoded\":{\"stringValue\":\"x\"},\"raw_bytes\":{\"integerValue\":\"1\"},\"encoded_bytes\":{\"integerValue\":\"1\"},\"vocab_epoch\":{\"integerValue\":\"1\"},\"updated_at\":{\"integerValue\":\"1\"}}}],\"nextPageToken\":\"M2\"}")?
+assert m.records.len() == 1
+assert m.next_page_token == "M2"
+let v = parse_firestore_vault_page("{\"documents\":[{\"fields\":{\"id\":{\"stringValue\":\"v1\"},\"kind\":{\"stringValue\":\"secret\"},\"value\":{\"stringValue\":\"s\"},\"created_at\":{\"integerValue\":\"1\"}}}]}")?
+assert v.entries.len() == 1
+assert v.next_page_token == ""
+}
+
+test "firestore 401/403 message points to expired MARROW_FIREBASE_TOKEN" {
+let msg = firestore_auth_error_message("pull_vocab", "401")
+assert msg.starts_with("Firestore pull_vocab HTTP 401:")
+assert msg.ends_with("Set a fresh MARROW_FIREBASE_TOKEN and re-run sync.")
 }
 
 test "json_escape emits two-char escapes for control characters" {
