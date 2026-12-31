@@ -463,11 +463,49 @@ false,
 100,
 )
 assert res.vault_entries.len() == 1
-// Non-stopwords: user, prefers, blood, fast, memory, key (the, for, with stripped)
-assert res.new_vocab.len() == 6
+// Non-stopwords: user, prefers, blood, fast, memory, with, key (the, for stripped;
+// "with" is polarity and is kept)
+assert res.new_vocab.len() == 7
 let decoded = decode(res.encoded.clone(), vocab)
-assert decoded.contains("user prefers blood fast memory key {{v:")
+assert decoded.contains("user prefers blood fast memory with key {{v:")
 assert !decoded.contains("sk-test-1234567890")
+}
+
+test "encode keeps negation and polarity so opposite facts get distinct codes" {
+let vocab = marrow.types.VocabIndex.empty()
+let neg = encode("deploy sem cache, flag off", mut vocab, true, false, 100)
+let pos = encode("deploy com cache, flag on", mut vocab, true, false, 101)
+assert decode(neg.encoded.clone(), vocab.clone()) == "deploy sem cache flag off"
+assert decode(pos.encoded.clone(), vocab.clone()) == "deploy com cache flag on"
+assert neg.encoded != pos.encoded
+// Polarity words get their own codes, absent from the opposite memory.
+let sem = query_to_codes("sem", vocab.clone())
+let off = query_to_codes("off", vocab.clone())
+let com = query_to_codes("com", vocab.clone())
+let on = query_to_codes("on", vocab.clone())
+assert sem.len() == 1 && off.len() == 1 && com.len() == 1 && on.len() == 1
+let neg_codes: Vec<str> = [sem[0].clone(), off[0].clone()]
+let pos_codes: Vec<str> = [com[0].clone(), on[0].clone()]
+assert match_score(neg.encoded.clone(), neg_codes.clone()) == 2
+assert match_score(pos.encoded.clone(), neg_codes) == 0
+assert match_score(pos.encoded.clone(), pos_codes.clone()) == 2
+assert match_score(neg.encoded.clone(), pos_codes) == 0
+}
+
+test "search query with negation ranks the negated fact first" {
+let vocab = marrow.types.VocabIndex.empty()
+let neg = encode("deploy sem cache, flag off", mut vocab, true, false, 100)
+let pos = encode("deploy com cache, flag on", mut vocab, true, false, 101)
+let terms = query_terms("sem cache off", vocab.clone())
+assert terms.len() == 3
+let s_neg = weighted_match_score(neg.encoded.clone(), terms.clone())
+let s_pos = weighted_match_score(pos.encoded.clone(), terms)
+assert s_neg == 3.0
+assert s_pos == 1.0
+assert s_neg > s_pos
+// And the opposite query prefers the opposite fact.
+let terms2 = query_terms("com cache on", vocab.clone())
+assert weighted_match_score(pos.encoded.clone(), terms2.clone()) > weighted_match_score(neg.encoded.clone(), terms2)
 }
 
 test "reencode preserves exact meaning under canonical remapping" {

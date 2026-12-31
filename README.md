@@ -54,8 +54,8 @@ First memory:
 ./marrow save "The agent prefers Blood with api key sk-proj-1234567890" --ns test
 # Saved m_… [test]
 #   raw    : 55 bytes
-#   encoded: 29 bytes -> 0 1 2 3 4 {{v:a_…}}
-#   decoded: agent prefers blood api key {{v:a_…}}
+#   encoded: 31 bytes -> 0 1 2 3 4 5 {{v:a_…}}
+#   decoded: agent prefers blood with api key {{v:a_…}}
 
 ./marrow search "blood"
 ./marrow list --ns test

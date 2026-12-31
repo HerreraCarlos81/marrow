@@ -6,6 +6,21 @@ namespace marrow.stopwords
 /// Stripping stopwords keeps agent memories dense and focused on entities, actions,
 /// constraints, and facts — reducing both dictionary growth and stored byte size.
 /// Callers can disable this behavior with --keep-stopwords / strip_stopwords: false.
+///
+/// Only pure fillers are listed (articles, pronouns, ser/estar/ter, be/have,
+/// conjunctions like the/and/or). Words that carry negation, polarity, direction
+/// or temporality are NEVER stopwords, because dropping them inverts or changes
+/// the stored fact ("deploy sem cache, flag off" must not collapse into the same
+/// keywords as "deploy com cache, flag on"). Kept on purpose, among others:
+///   PT: não, sem, com, contra, antes, depois, após, até, sob, sobre, entre,
+///       nunca, jamais, nem, nenhum, nenhuma, no
+///   EN: not, no, never, without, with, against, off, on, before, after, from,
+///       to, up, down, in, out, over, under, above, below, into, through,
+///       between, until
+///
+/// Trade-off on "no": in PT it is the contraction em+o (pure filler), in EN it is
+/// a negation. A single bilingual list cannot tell them apart, so "no" is kept:
+/// a few extra PT codes are cheaper than silently losing an EN negation.
 pub fn is_stopword(word: str) -> bool {
 if word.len() == 0 {
 return true
@@ -14,9 +29,8 @@ return true
 match word {
 // --- Portuguese stopwords ---
 "a" | "o" | "as" | "os" | "um" | "uma" | "uns" | "umas"
-| "de" | "do" | "da" | "dos" | "das" | "em" | "no" | "na" | "nos" | "nas"
+| "de" | "do" | "da" | "dos" | "das" | "em" | "na" | "nos" | "nas"
 | "por" | "pelo" | "pela" | "pelos" | "pelas" | "para" | "pra" | "pro"
-| "com" | "sem" | "sob" | "sobre" | "entre" | "ate" | "após" | "apos"
 | "e" | "ou" | "mas" | "porem" | "contudo" | "todavia" | "pois" | "que"
 | "se" | "como" | "quando" | "onde" | "qual" | "quais" | "quem" | "cujo"
 | "este" | "esta" | "estes" | "estas" | "isto"
@@ -33,11 +47,9 @@ match word {
 | "tambem" | "também" | "muito" | "muita" | "muitos" | "muitas"
 | "entao" | "então" | "assim" | "aqui" | "ali" | "la" | "lá" => true
 
-// --- English stopwords (omitting "as", "do", "no" already covered above) ---
+// --- English stopwords (omitting "as", "do" already covered above) ---
 "the" | "an" | "and" | "or" | "but" | "if" | "then" | "else"
-| "of" | "at" | "by" | "for" | "with" | "about" | "against" | "between"
-| "into" | "through" | "during" | "before" | "after" | "above" | "below"
-| "to" | "from" | "up" | "down" | "in" | "out" | "on" | "off" | "over" | "under"
+| "of" | "at" | "by" | "for" | "about" | "during"
 | "is" | "am" | "are" | "was" | "were" | "be" | "been" | "being"
 | "have" | "has" | "had" | "having" | "does" | "did" | "doing"
 | "would" | "should" | "could" | "ought" | "will" | "shall" | "can"
@@ -46,7 +58,7 @@ match word {
 | "my" | "your" | "his" | "her" | "our" | "ours"
 | "what" | "which" | "who" | "whom" | "whose" | "where" | "when" | "why" | "how"
 | "so" | "than" | "too" | "very" | "just" | "also" | "only" | "own"
-| "same" | "such" | "until" | "while" | "because" | "there" | "here" => true
+| "same" | "such" | "while" | "because" | "there" | "here" => true
 
 e => false
 }
@@ -55,7 +67,6 @@ e => false
 test "stopwords recognizes EN and PT fillers but keeps meaningful words" {
 assert is_stopword("the")
 assert is_stopword("para")
-assert is_stopword("with")
 assert is_stopword("pelo")
 // Never strip negations! ("não" / "not" completely invert meaning.)
 assert !is_stopword("not")
@@ -64,4 +75,28 @@ assert !is_stopword("não")
 assert !is_stopword("blood")
 assert !is_stopword("firebase")
 assert !is_stopword("architecture")
+}
+
+test "stopwords keep PT negation, polarity, direction and time words" {
+for w in ["sem", "com", "contra", "antes", "depois", "apos", "após", "ate", "até",
+"sob", "sobre", "entre", "nunca", "jamais", "nem", "nenhum", "nenhuma", "no"] {
+assert !is_stopword(w)
+}
+}
+
+test "stopwords keep EN negation, polarity, direction and time words" {
+for w in ["no", "never", "against", "off", "on", "before", "after", "from", "to",
+"up", "down", "in", "out", "over", "under", "above", "below", "into",
+"through", "between", "until", "without", "with"] {
+assert !is_stopword(w)
+}
+}
+
+test "stopwords still strip pure PT and EN fillers" {
+for w in ["a", "o", "os", "um", "uma", "de", "do", "da", "em", "na", "e", "ou", "que",
+"eu", "ele", "ela", "meu", "ser", "estar", "ter", "foi", "é",
+"the", "an", "and", "or", "of", "is", "are", "was", "be", "have", "has",
+"it", "this", "that", "i", "you", "they", "my"] {
+assert is_stopword(w)
+}
 }
