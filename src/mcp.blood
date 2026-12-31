@@ -232,10 +232,22 @@ for b in std.bytes.of_str(s) {
 match b {
 34 => out.push_str("\\\"")
 92 => out.push_str("\\\\")
-10 => out.push_str("\n")
-13 => out.push_str("\r")
-9 => out.push_str("\t")
-_ => out.push_byte(b)
+10 => out.push_str("\\n")
+13 => out.push_str("\\r")
+9 => out.push_str("\\t")
+_ => {
+if b < 32 {
+// Other C0 control characters: JSON requires \u00XX.
+let hex = "0123456789abcdef"
+let hi = ((b >> 4) & 0x0F).to_u64()
+let lo = (b & 0x0F).to_u64()
+out.push_str("\\u00")
+out.push_str(hex[hi..hi + 1])
+out.push_str(hex[lo..lo + 1])
+} else {
+out.push_byte(b)
+}
+}
 }
 }
 out.into_str_lossy()
@@ -243,4 +255,20 @@ out.into_str_lossy()
 
 priv fn tools_manifest_json() -> str {
 r#"{"tools":[{"name":"memory_save","description":"Compress and store a memory. Sensitive/non-convertible items (emails, API keys, URLs, UUIDs, secrets) are automatically isolated in a separate vault DB. Stopwords (EN/PT) are stripped by default and words are encoded as Base62 codes.","inputSchema":{"type":"object","properties":{"content":{"type":"string"},"namespace":{"type":"string","default":"default"},"tags":{"type":"string","default":""},"strip_stopwords":{"type":"boolean","default":true}},"required":["content"]}},{"name":"memory_search","description":"Search memories by keyword, ranked by weighted match score (exact keyword 1.0; unknown keywords expand fuzzy over the vocabulary at lower weight, so typos, prefixes and plurals still match), most recent first on ties. Accents are ignored (memoria matches memória). Vault references remain redacted as {{v:<id>}}.","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"namespace":{"type":"string"},"limit":{"type":"integer","default":10}},"required":["query"]}},{"name":"memory_list","description":"List recent memories (redacted).","inputSchema":{"type":"object","properties":{"namespace":{"type":"string"},"limit":{"type":"integer","default":20}}}},{"name":"memory_delete","description":"Delete a memory by ID.","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}},{"name":"memory_stats","description":"Return storage, compression ratio, vocabulary size, and Firebase sync epoch stats.","inputSchema":{"type":"object","properties":{}}},{"name":"vault_reveal","description":"Reveal the original value of a {{v:<id>}} placeholder stored in the separate vault DB. May be restricted by your harness.","inputSchema":{"type":"object","properties":{"ref_id":{"type":"string"}},"required":["ref_id"]}},{"name":"memory_sync","description":"Synchronize with Firebase Firestore and reformulate (re-encode) all local memories to match the user's canonical Base62 dictionary.","inputSchema":{"type":"object","properties":{"sync_vault":{"type":"boolean","default":false}}}}]}"#
+}
+
+test "escape_str emits two-char escapes for control characters" {
+assert escape_str("a\nb") == "a\\nb"
+assert escape_str("a\rb") == "a\\rb"
+assert escape_str("a\tb") == "a\\tb"
+assert escape_str("say \"hi\"") == "say \\\"hi\\\""
+assert escape_str("c:\\dir") == "c:\\\\dir"
+let ctl = std.bytes.Bytes.new()
+ctl.push_str("x")
+ctl.push_byte(1)
+ctl.push_byte(31)
+ctl.push_str("y")
+assert escape_str(ctl.into_str_lossy()) == "x\\u0001\\u001fy"
+assert !escape_str("line1\nline2\r\n").contains("\n")
+assert escape_str("memória ok") == "memória ok"
 }

@@ -233,10 +233,22 @@ for b in std.bytes.of_str(s) {
 match b {
 34 => out.push_str("\\\"")
 92 => out.push_str("\\\\")
-10 => out.push_str("\n")
-13 => out.push_str("\r")
-9 => out.push_str("\t")
-_ => out.push_byte(b)
+10 => out.push_str("\\n")
+13 => out.push_str("\\r")
+9 => out.push_str("\\t")
+_ => {
+if b < 32 {
+// Other C0 control characters: JSON requires \u00XX.
+let hex = "0123456789abcdef"
+let hi = ((b >> 4) & 0x0F).to_u64()
+let lo = (b & 0x0F).to_u64()
+out.push_str("\\u00")
+out.push_str(hex[hi..hi + 1])
+out.push_str(hex[lo..lo + 1])
+} else {
+out.push_byte(b)
+}
+}
 }
 }
 out.into_str_lossy()
@@ -481,4 +493,20 @@ created_at: std.num.parse_i64(d.fields.created_at.integerValue) ?? 0,
 })
 }
 out
+}
+
+test "json_escape emits two-char escapes for control characters" {
+assert json_escape("a\nb") == "a\\nb"
+assert json_escape("a\rb") == "a\\rb"
+assert json_escape("a\tb") == "a\\tb"
+assert json_escape("say \"hi\"") == "say \\\"hi\\\""
+assert json_escape("c:\\dir") == "c:\\\\dir"
+let ctl = std.bytes.Bytes.new()
+ctl.push_str("x")
+ctl.push_byte(1)
+ctl.push_byte(31)
+ctl.push_str("y")
+assert json_escape(ctl.into_str_lossy()) == "x\\u0001\\u001fy"
+assert !json_escape("line1\nline2\r\n").contains("\n")
+assert json_escape("memória ok") == "memória ok"
 }
