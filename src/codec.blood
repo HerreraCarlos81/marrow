@@ -268,7 +268,8 @@ out
 }
 
 /// One vocabulary code a query term can match, with its relevance weight:
-/// 1.0 for an exact term, less for a fuzzy expansion (see fuzzy_candidates).
+/// 1.0 for an exact term, 0.7 for a light singular/plural variant of a known
+/// term, or less for an unknown-term fuzzy expansion (see fuzzy_candidates).
 pub struct WeightedCode {
 pub code: str,
 pub weight: f64,
@@ -404,11 +405,121 @@ out.push(WeightedCode { code, weight: cand.weight })
 out
 }
 
+const MORPH_WEIGHT: f64 = 0.7
+
+priv fn is_ascii_vowel(b: u8) -> bool {
+b == 97 || b == 101 || b == 105 || b == 111 || b == 117
+}
+
+priv fn takes_es_plural(stem: str) -> bool {
+stem.ends_with("s")
+|| stem.ends_with("x")
+|| stem.ends_with("z")
+|| stem.ends_with("r")
+|| stem.ends_with("o")
+|| stem.ends_with("ch")
+|| stem.ends_with("sh")
+}
+
+/// Generates plausible light PT/EN singular/plural variants for an already
+/// normalized known word (s/es, oes<->ao, ais<->al, ies<->y). Purely numeric
+/// and very short words (< 3 bytes) do not expand. Rules are kept symmetric so
+/// singular <-> plural pairs match in both directions without broad stemming.
+priv fn morphological_variants(word: str) -> Vec<str> {
+let out: Vec<str> = []
+let n = word.len()
+if is_all_digits(word.clone()) || n < 3 {
+return out
+}
+let bytes = std.bytes.of_str(word.clone())
+
+// Regular -s (singular -> plural and plural -> singular).
+if !word.ends_with("s") {
+out.push("${word}s")
+} else if n >= 4 && !word.ends_with("ss") {
+out.push(word[0..n - 1].clone())
+}
+
+// -es (EN s/x/z/ch/sh/o and PT r/z/s: box<->boxes, class<->classes,
+// servidor<->servidores, mes<->meses, vez<->vezes).
+if takes_es_plural(word.clone()) {
+out.push("${word}es")
+}
+if n >= 5 && word.ends_with("es") {
+let stem = word[0..n - 2]
+if takes_es_plural(stem.clone()) {
+out.push(stem.clone())
+}
+}
+
+// PT -ao <-> -oes (acao<->acoes, versao<->versoes; stem >= 2 avoids nao).
+if n >= 4 && word.ends_with("ao") {
+let stem = word[0..n - 2]
+out.push("${stem}oes")
+}
+if n >= 5 && word.ends_with("oes") {
+let stem = word[0..n - 3]
+out.push("${stem}ao")
+}
+
+// PT -al <-> -ais (animal<->animais, local<->locais; stem >= 2 avoids mal/mais, pais/pal).
+if n >= 4 && word.ends_with("al") {
+let stem = word[0..n - 2]
+out.push("${stem}ais")
+}
+if n >= 5 && word.ends_with("ais") {
+let stem = word[0..n - 3]
+out.push("${stem}al")
+}
+
+// EN consonant+y <-> -ies (memory<->memories, query<->queries; key->keys uses -s).
+if word.ends_with("y") && !is_ascii_vowel(bytes[n - 2]) {
+let stem = word[0..n - 1]
+out.push("${stem}ies")
+}
+if n >= 5 && word.ends_with("ies") && !is_ascii_vowel(bytes[n - 4]) {
+let stem = word[0..n - 3]
+out.push("${stem}y")
+}
+
+out
+}
+
+/// Builds the candidate list for a known query term: exact code at weight 1.0,
+/// plus any plausible singular/plural variant already present in vocab at
+/// weight 0.7 (below exact 1.0, above unknown fuzzy 0.5/0.4/0.3).
+priv fn known_term_candidates(
+word: str,
+exact_code: str,
+vocab: marrow.types.VocabIndex,
+) -> Vec<WeightedCode> {
+let candidates: Vec<WeightedCode> = [WeightedCode { code: exact_code.clone(), weight: 1.0 }]
+for variant in morphological_variants(word.clone()) {
+if variant == word || marrow.stopwords.is_stopword(variant.clone()) {
+continue
+}
+if vocab.word_to_code.get_cloned(variant) is .Some(var_code) {
+let dup = false
+for existing in candidates {
+if existing.code == var_code {
+dup = true
+break
+}
+}
+if !dup {
+candidates.push(WeightedCode { code: var_code, weight: MORPH_WEIGHT })
+}
+}
+}
+candidates
+}
+
 /// Normalizes a search query into distinct weighted terms. Known words match
-/// exactly (weight 1.0) and never expand; unknown words expand fuzzy over
-/// the vocabulary (fuzzy-always, no result-count threshold). Stopwords are
-/// dropped, repeated terms count once, and a term with no exact or fuzzy
-/// candidate contributes nothing and is omitted.
+/// exactly (weight 1.0) and add only plausible PT/EN singular/plural variants
+/// already present in the vocabulary at weight 0.7 (never fuzzy); unknown words
+/// expand fuzzy over the vocabulary at 0.5/0.4/0.3 (fuzzy-always, no
+/// result-count threshold). Stopwords are dropped, repeated terms count once,
+/// and a term with no exact or fuzzy candidate contributes nothing and is omitted.
 pub fn query_terms(query: str, vocab: marrow.types.VocabIndex) -> Vec<QueryTerm> {
 let terms: Vec<QueryTerm> = []
 let seen: Vec<str> = []
@@ -443,7 +554,7 @@ continue
 }
 seen.push(word.clone())
 if vocab.word_to_code.get_cloned(word.clone()) is .Some(code) {
-terms.push(QueryTerm { candidates: [WeightedCode { code, weight: 1.0 }] })
+terms.push(QueryTerm { candidates: known_term_candidates(word, code, vocab.clone()) })
 } else {
 let candidates = fuzzy_candidates(word, vocab.clone())
 if candidates.len() > 0 {
@@ -625,16 +736,126 @@ let t2 = query_terms("noteb", vocab.clone())
 assert weighted_match_score(codes[0], t2) == 0.5
 }
 
-test "known query term never expands fuzzy" {
+test "known query term without morphological variant never expands fuzzy" {
 let vocab = marrow.types.VocabIndex.empty()
-let _ = encode("notebook notebooks", mut vocab, true, false, 100)
+let _ = encode("notebook note notebok notebookpro orcamento", mut vocab, true, false, 100)
 let terms = query_terms("notebook", vocab.clone())
 assert terms.len() == 1
 assert terms[0].candidates.len() == 1
 assert terms[0].candidates[0].weight == 1.0
-// A memory holding only the plural scores 0 for the exact singular query.
-let plural = query_to_codes("notebooks", vocab.clone())
-assert weighted_match_score(plural[0], terms) == 0.0
+// Typo, prefix, and compound neighbors must not pollute an exact known query.
+let note = query_to_codes("note", vocab.clone())
+let typo = query_to_codes("notebok", vocab.clone())
+let comp = query_to_codes("notebookpro", vocab.clone())
+assert weighted_match_score(note[0], terms.clone()) == 0.0
+assert weighted_match_score(typo[0], terms.clone()) == 0.0
+assert weighted_match_score(comp[0], terms) == 0.0
+// Another known word with no plural/singular in vocab also stays single-candidate.
+let orc_terms = query_terms("orcamento", vocab.clone())
+assert orc_terms.len() == 1
+assert orc_terms[0].candidates.len() == 1
+assert orc_terms[0].candidates[0].weight == 1.0
+}
+
+test "known term expands notebook <-> notebooks at weight 0.7 with exact > plural" {
+let vocab = marrow.types.VocabIndex.empty()
+let mem_sg = encode("notebook novo", mut vocab, true, false, 100)
+let mem_pl = encode("notebooks usados", mut vocab, true, false, 101)
+let mem_both = encode("notebook notebooks", mut vocab, true, false, 102)
+
+let sg_terms = query_terms("notebook", vocab.clone())
+assert sg_terms.len() == 1
+assert sg_terms[0].candidates.len() == 2
+let s_exact_sg = weighted_match_score(mem_sg.encoded.clone(), sg_terms.clone())
+let s_plural = weighted_match_score(mem_pl.encoded.clone(), sg_terms.clone())
+let s_both = weighted_match_score(mem_both.encoded.clone(), sg_terms)
+assert s_exact_sg == 1.0
+assert s_plural == 0.7
+assert s_exact_sg > s_plural
+assert s_both == 1.0
+
+let pl_terms = query_terms("notebooks", vocab.clone())
+assert pl_terms.len() == 1
+assert pl_terms[0].candidates.len() == 2
+let p_exact_pl = weighted_match_score(mem_pl.encoded.clone(), pl_terms.clone())
+let p_singular = weighted_match_score(mem_sg.encoded.clone(), pl_terms)
+assert p_exact_pl == 1.0
+assert p_singular == 0.7
+assert p_exact_pl > p_singular
+}
+
+test "known term morphology covers PT memoria/memorias and PT/EN plural rules" {
+let vocab = marrow.types.VocabIndex.empty()
+let m_mem_sg = encode("memória afetiva", mut vocab, true, false, 100)
+let m_mem_pl = encode("memórias antigas", mut vocab, true, false, 101)
+let _ = encode("ação ações animal animais memory memories box boxes servidor servidores key keys", mut vocab, true, false, 102)
+
+// PT memoria <-> memorias (accent-folded)
+let q_mem = query_terms("memória", vocab.clone())
+assert weighted_match_score(m_mem_sg.encoded.clone(), q_mem.clone()) == 1.0
+assert weighted_match_score(m_mem_pl.encoded.clone(), q_mem) == 0.7
+let q_mems = query_terms("memorias", vocab.clone())
+assert weighted_match_score(m_mem_pl.encoded.clone(), q_mems.clone()) == 1.0
+assert weighted_match_score(m_mem_sg.encoded.clone(), q_mems) == 0.7
+
+// PT oes <-> ao
+let acao = query_to_codes("acao", vocab.clone())[0]
+let acoes = query_to_codes("acoes", vocab.clone())[0]
+assert weighted_match_score(acoes.clone(), query_terms("ação", vocab.clone())) == 0.7
+assert weighted_match_score(acao.clone(), query_terms("ações", vocab.clone())) == 0.7
+
+// PT ais <-> al
+let animal = query_to_codes("animal", vocab.clone())[0]
+let animais = query_to_codes("animais", vocab.clone())[0]
+assert weighted_match_score(animais.clone(), query_terms("animal", vocab.clone())) == 0.7
+assert weighted_match_score(animal.clone(), query_terms("animais", vocab.clone())) == 0.7
+
+// EN ies <-> y (and vowel+y uses -s)
+let memory = query_to_codes("memory", vocab.clone())[0]
+let memories = query_to_codes("memories", vocab.clone())[0]
+assert weighted_match_score(memories.clone(), query_terms("memory", vocab.clone())) == 0.7
+assert weighted_match_score(memory.clone(), query_terms("memories", vocab.clone())) == 0.7
+let key = query_to_codes("key", vocab.clone())[0]
+let keys = query_to_codes("keys", vocab.clone())[0]
+assert weighted_match_score(keys.clone(), query_terms("key", vocab.clone())) == 0.7
+assert weighted_match_score(key.clone(), query_terms("keys", vocab.clone())) == 0.7
+
+// EN/PT -es
+let box_c = query_to_codes("box", vocab.clone())[0]
+let boxes_c = query_to_codes("boxes", vocab.clone())[0]
+assert weighted_match_score(boxes_c.clone(), query_terms("box", vocab.clone())) == 0.7
+assert weighted_match_score(box_c.clone(), query_terms("boxes", vocab.clone())) == 0.7
+let srv = query_to_codes("servidor", vocab.clone())[0]
+let srvs = query_to_codes("servidores", vocab.clone())[0]
+assert weighted_match_score(srvs.clone(), query_terms("servidor", vocab.clone())) == 0.7
+assert weighted_match_score(srv.clone(), query_terms("servidores", vocab.clone())) == 0.7
+}
+
+test "known term morphology guards short, numeric, and negation words against pollution" {
+let vocab = marrow.types.VocabIndex.empty()
+let _ = encode("2024 2024s on ons not notes nao noes antes ant mal mais pais pal", mut vocab, true, false, 100)
+
+assert query_terms("2024", vocab.clone())[0].candidates.len() == 1
+assert query_terms("on", vocab.clone())[0].candidates.len() == 1
+
+let notes = query_to_codes("notes", vocab.clone())[0]
+let not_c = query_to_codes("not", vocab.clone())[0]
+assert weighted_match_score(notes.clone(), query_terms("not", vocab.clone())) == 0.0
+assert weighted_match_score(not_c.clone(), query_terms("notes", vocab.clone())) == 0.0
+
+let noes = query_to_codes("noes", vocab.clone())[0]
+assert weighted_match_score(noes, query_terms("nao", vocab.clone())) == 0.0
+
+let ant = query_to_codes("ant", vocab.clone())[0]
+assert weighted_match_score(ant, query_terms("antes", vocab.clone())) == 0.0
+
+let mais = query_to_codes("mais", vocab.clone())[0]
+let mal = query_to_codes("mal", vocab.clone())[0]
+assert weighted_match_score(mais, query_terms("mal", vocab.clone())) == 0.0
+assert weighted_match_score(mal, query_terms("mais", vocab.clone())) == 0.0
+
+let pal = query_to_codes("pal", vocab.clone())[0]
+assert weighted_match_score(pal, query_terms("pais", vocab.clone())) == 0.0
 }
 
 test "fuzzy weight ranks below exact and sums per term" {
