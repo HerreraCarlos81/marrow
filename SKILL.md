@@ -24,9 +24,12 @@ network, no API key. Repository: https://github.com/HerreraCarlos81/hemomnesis
 - `memory_stats()` — counts, vocabulary size, compression ratio.
 - `vault_reveal(ref_id)` — reveal a `{{v:<id>}}` secret. Call only when the
   user explicitly needs the value used; never log or repeat it unnecessarily.
-- `memory_sync()` — optional Firebase delta sync (experimental). Exchanges
-  memory deltas with tombstones; local Base62 vocabulary and `vault.db` are
-  strictly local and never synced.
+- `memory_sync()` — optional BYO Firebase delta sync (your own free Spark
+  project, no central server). Uses durable refresh credentials in
+  `$HEMOMNESIS_DIR/config.toml` (`0600`) with automatic ID token refresh, or
+  `HEMOMNESIS_FIREBASE_*` env overrides (`env > config.toml`). Exchanges memory
+  deltas with tombstones; local Base62 vocabulary and `vault.db` are strictly
+  local and never synced.
 
 ## Best practices
 
@@ -46,4 +49,7 @@ hemomnesis save "..." --ns global
 hemomnesis search "keywords"
 hemomnesis list --ns global
 hemomnesis stats
+hemomnesis sync setup   # interactive BYO Firebase setup -> $HEMOMNESIS_DIR/config.toml (0600)
+hemomnesis sync status  # verify auth + Firestore rules (never prints secrets)
+hemomnesis sync         # sync deltas (auto-refreshes ID token)
 ```

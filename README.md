@@ -178,6 +178,9 @@ hemomnesis list --ns global --limit 20
 hemomnesis delete m_xxxxxxxx
 hemomnesis vault-reveal '{{v:a_xxxxxxxx}}'       # only when you truly need the secret
 hemomnesis stats
+hemomnesis sync setup                            # guided BYO Firebase setup (~5 min)
+hemomnesis sync status                           # verify auth + Firestore rules (no secrets printed)
+hemomnesis sync                                  # sync memory deltas (auto-refreshes ID token)
 ```
 
 ## How it works
@@ -268,16 +271,95 @@ vault secrets.
   syncing. Local SQLite `memory.db` files migrate automatically and
   idempotently (adding the `deleted` column).
 
+## Sync setup (5 minutes, your own Firebase)
+
+Hemomnesis is open source and **BYO Firebase (Bring Your Own Firebase)**:
+there is **no Hemomnesis server in the middle** — the binary talks directly to
+your own Firebase project, so your synced memories live exclusively in your
+own Firebase account (while `vault.db` and the local Base62 vocabulary never
+leave your machine).
+
+- **Cost:** runs on Firebase's **free Spark plan** (no credit card required for
+  Email/Password Authentication and Cloud Firestore's free quota).
+- **Native CLI wizard:** `hemomnesis sync setup` runs directly inside the Blood
+  binary (using Blood's `StdinLineReader` and `std.sys.Tty.prompt_no_echo` for
+  hidden password input — no companion script required).
+- **Why Email/Password auth:** Anonymous Auth permanently orphans your synced
+  memories under `users/{uid}/hemomnesis_memories` if your local refresh token
+  is ever lost, and prevents connecting a second device to the same `uid`.
+  Email/Password gives you the exact same `uid` across machines and trivial
+  recovery if `config.toml` is ever deleted, with zero OAuth callback servers.
+
+Run the guided wizard:
+
+```sh
+hemomnesis sync setup
+```
+
+The wizard prints exact Firebase Console links, tells you what to click at each
+step, and validates pasted values immediately:
+
+1. **Create a Firebase project (Spark free plan)** at
+   `https://console.firebase.google.com/` and paste your **Project ID**.
+2. **Enable Email/Password Authentication** at
+   `https://console.firebase.google.com/project/<project-id>/authentication/providers`.
+3. **Create a Cloud Firestore database** (production mode) at
+   `https://console.firebase.google.com/project/<project-id>/firestore`.
+4. **Register a Web App (`</>`)** at
+   `https://console.firebase.google.com/project/<project-id>/settings/general`
+   and paste its **Web API Key** (`AIza...`).
+5. **Create or sign in** (`[c]` on your first device, `[s]` on additional
+   devices to share the same `uid`) via Firebase Auth REST
+   (`identitytoolkit.googleapis.com`). If creating an email that already exists,
+   setup automatically falls back to sign-in.
+6. **Publish [`firebase/firestore.rules`](firebase/firestore.rules)**: if the
+   `firebase` CLI is on `PATH`, the wizard offers to deploy rules automatically;
+   otherwise it prints the exact rules and Console URL
+   (`.../firestore/rules`) to paste and publish.
+
+### Durable credentials and automatic refresh
+
+- Setup writes `project_id`, `api_key`, `uid`, and the durable `refresh_token`
+  to `$HEMOMNESIS_DIR/config.toml` with strict **`0600`** permissions (owner
+  read/write only).
+- **Your password is NEVER saved** and tokens/passwords are never logged.
+- `hemomnesis sync` (and MCP `memory_sync`) exchanges the `refresh_token` for a
+  short-lived ID token via `securetoken.googleapis.com` automatically whenever
+  needed or on HTTP `401` (and persists any rotated refresh token back to
+  `config.toml` with `0600`). You never have to paste an expiring 1-hour ID
+  token again.
+
+### Verify your connection
+
+```sh
+hemomnesis sync status
+```
+
+`sync status` displays the configured `project_id`, `uid`, config source, and
+auth mode (never printing secrets), tests authentication + a Firestore read
+probe, and reports actionable causes on failure:
+
+- **HTTP `403`** → Firestore security rules not published yet (or UID mismatch)
+- **HTTP `404`** → Cloud Firestore `(default)` database not created yet (or wrong `project_id`)
+- **Auth errors (`CONFIGURATION_NOT_FOUND` / `OPERATION_NOT_ALLOWED` / `API_KEY_INVALID` / `INVALID_REFRESH_TOKEN`)** → Email/Password provider disabled, invalid API key, or revoked refresh token
+
 ## Configuration
+
+Firebase sync reads `$HEMOMNESIS_DIR/config.toml` (created with mode `0600` by
+`hemomnesis sync setup`). Environment variables always take precedence over
+`config.toml` (**`env > config.toml`**):
 
 | Variable | Meaning |
 |---|---|
-| `HEMOMNESIS_DIR` | Data directory (default `~/.hemomnesis`) |
-| `HEMOMNESIS_FIREBASE_PROJECT` | Firestore project id (sync only) |
-| `HEMOMNESIS_FIREBASE_UID` | Firebase user id (sync only) |
-| `HEMOMNESIS_FIREBASE_TOKEN` | Firebase ID token (sync only) |
-| `HEMOMNESIS_FIREBASE_API_KEY` | Firebase API key (sync only) |
+| `HEMOMNESIS_DIR` | Data directory (default `~/.hemomnesis`; stores `memory.db`, `vault.db`, `config.toml`) |
+| `HEMOMNESIS_FIREBASE_PROJECT` | Firestore project id override (sync only) |
+| `HEMOMNESIS_FIREBASE_UID` | Firebase user id override (sync only) |
+| `HEMOMNESIS_FIREBASE_API_KEY` | Firebase Web API key override (sync only) |
+| `HEMOMNESIS_FIREBASE_REFRESH_TOKEN` | Durable Firebase refresh token override (auto-refreshes ID tokens) |
+| `HEMOMNESIS_FIREBASE_TOKEN` | Static Firebase ID token override (optional; takes precedence over refresh flow) |
 | `HEMOMNESIS_FIREBASE_BASE_URL` | Override Firestore endpoint (e.g. an audited TLS proxy) |
+| `HEMOMNESIS_FIREBASE_AUTH_BASE_URL` | Override Identity Toolkit Auth endpoint (default `https://identitytoolkit.googleapis.com`) |
+| `HEMOMNESIS_FIREBASE_TOKEN_BASE_URL` | Override Secure Token refresh endpoint (default `https://securetoken.googleapis.com`) |
 
 Firestore rules isolating each user under `users/{uid}/…` are in
 [`firebase/firestore.rules`](firebase/firestore.rules):

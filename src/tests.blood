@@ -1735,3 +1735,523 @@ assert top3_bm25[2].id == "m_dup3"
 }
 }
 }
+
+// ---------------------------------------------------------------------------
+// Offline Mock HTTP layer & Firebase quick-setup / auto-refresh / status tests
+// ---------------------------------------------------------------------------
+
+priv struct MockHttpReply {
+pub status: u16,
+pub body: str,
+}
+
+priv struct RecordedHttpReq {
+pub method: http.Method,
+pub url: str,
+pub auth_header: str,
+pub body: str,
+}
+
+priv struct MockHttpState {
+pub cap: http.BodyMintCap,
+pub queue: Vec<MockHttpReply>,
+pub queue_pos: u64,
+pub recorded: Vec<RecordedHttpReq>,
+pub slot_bodies: Vec<Vec<u8>>,
+pub slot_done: Vec<bool>,
+}
+
+priv fn mock_http_state_new(replies: Vec<MockHttpReply>) -> std.sync.Shared<std.sync.Mutex<MockHttpState>> {
+std.sync.Shared.new_mutex(MockHttpState {
+cap: http.next_client_issuer(),
+queue: replies.clone(),
+queue_pos: 0u64,
+recorded: [],
+slot_bodies: [],
+slot_done: [],
+})
+}
+
+priv fn extract_client_body_text(body: http.ClientBody) -> str {
+match body {
+http.ClientBody.Empty => ""
+http.ClientBody.Text { data } => data.clone()
+http.ClientBody.Json { data } => data.clone()
+http.ClientBody.Bytes { data } => std.text.from_utf8_lossy(data)
+}
+}
+
+priv service MockHttpCtrl {
+fn recorded() -> Vec<RecordedHttpReq>;
+}
+
+/// Deterministic in-memory `http.Client` mock layer (zero network), modeled after
+/// `MockRemoteSync` / `http.Client.Stub` with sequential scripted responses so tests can
+/// exercise 401 -> refresh -> retry, signUp -> EMAIL_EXISTS -> signIn, and error paths.
+priv layer MockFirebaseHttp(replies: Vec<MockHttpReply>): http.Client, MockHttpCtrl {
+let store: std.sync.Shared<std.sync.Mutex<MockHttpState>> = mock_http_state_new(replies)
+
+fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+let auth = req.headers.get("Authorization") ?? ""
+let body_txt = extract_client_body_text(req.body.clone())
+let res: Result<(u16, http.BodyHandle), http.ClientError> = std.sync.Shared.with_mutex<MockHttpState, Result<(u16, http.BodyHandle), http.ClientError>>(store, |mut st: MockHttpState| {
+st.recorded.push(RecordedHttpReq {
+method: req.method,
+url: req.url.clone(),
+auth_header: auth.clone(),
+body: body_txt.clone(),
+})
+if st.queue_pos >= st.queue.len() {
+return .Err(http.ClientError.Request {
+method: req.method,
+url: req.url.clone(),
+kind: http.RequestError.Transport { detail: "MockFirebaseHttp: no scripted reply remaining" },
+})
+}
+let rep = st.queue[st.queue_pos].clone()
+st.queue_pos = st.queue_pos + 1u64
+let slot = st.slot_bodies.len().to_u32()
+st.slot_bodies.push(std.bytes.of_str(rep.body))
+st.slot_done.push(false)
+let handle = http.BodyHandle.mint(st.cap, slot, 1u32)
+.Ok((rep.status, move handle))
+})
+match res {
+.Ok((status, handle)) => http.OpenedResponse.new(status, http.ClientHeaders.new(), move handle)
+.Err(e) => fail e
+}
+}
+
+fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+let _ = max_bytes
+let chunk_opt: Option<http.ClientBodyChunk> = std.sync.Shared.with_mutex<MockHttpState, Option<http.ClientBodyChunk>>(store, |mut st: MockHttpState| {
+let .Some((slot, _gen)) = http.BodyHandle.parts(st.cap, handle) else {
+return .None
+}
+let idx = slot.to_u64()
+if idx >= st.slot_bodies.len() || st.slot_done[idx] {
+return .Some(http.ClientBodyChunk { data: [], done: true })
+}
+st.slot_done[idx] = true
+.Some(http.ClientBodyChunk { data: st.slot_bodies[idx].clone(), done: true })
+})
+match chunk_opt {
+.Some(ch) => ch
+.None => fail http.invalid_body_handle_error(http.Method.Get, "", "invalid mock body handle")
+}
+}
+
+fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+let cap = std.sync.Shared.with_mutex<MockHttpState, http.BodyMintCap>(store, |mut st: MockHttpState| {
+st.cap
+})
+let _ = http.BodyHandle.unpack(cap, move handle)
+}
+
+fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+let _ = reqs
+let _ = max_in_flight
+[]
+}
+
+fn recorded() -> Vec<RecordedHttpReq> {
+std.sync.Shared.with_mutex<MockHttpState, Vec<RecordedHttpReq>>(store, |mut st: MockHttpState| {
+st.recorded.clone()
+})
+}
+}
+
+/// Non-TTY mock layer so `std.sys.Tty.prompt_no_echo` falls back to `Stdio.Capture` cleanly in tests.
+priv layer MockNonTty: std.sys.Tty {
+fn winsize(_fd: std.os.Fd) -> std.sys.Winsize fails { std.sys.IoError } {
+fail std.sys.io_of(std.os.ENOTTY, "<stdin>")
+}
+fn raw_mode(_fd: std.os.Fd) -> std.sys.TtyMode fails { std.sys.IoError } {
+fail std.sys.io_of(std.os.ENOTTY, "<stdin>")
+}
+fn restore(_fd: std.os.Fd, _mode: std.sys.TtyMode) fails { std.sys.IoError } {
+fail std.sys.io_of(std.os.ENOTTY, "<stdin>")
+}
+}
+
+test "firebase auto-refresh: proactive refresh when no ID token, pulls and pushes with fresh bearer" {
+provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+let replies: Vec<MockHttpReply> = [
+// 1. Proactive refresh via securetoken.googleapis.com
+MockHttpReply {
+status: 200u16,
+body: "{\"id_token\":\"fresh_id_tok_1\",\"refresh_token\":\"ref_tok_1\",\"user_id\":\"uid_auto\",\"expires_in\":\"3600\"}",
+},
+// 2. Pull page from Firestore
+MockHttpReply {
+status: 200u16,
+body: "{\"documents\":[{\"fields\":{\"id\":{\"stringValue\":\"m_remote_1\"},\"namespace\":{\"stringValue\":\"work\"},\"tags\":{\"stringValue\":\"sync\"},\"content\":{\"stringValue\":\"Remote synced note\"},\"updated_at\":{\"integerValue\":\"2000\"},\"deleted\":{\"booleanValue\":false}}}]}",
+},
+// 3. Push local memory to Firestore
+MockHttpReply {
+status: 200u16,
+body: "{}",
+},
+]
+let fs_cfg = hemomnesis.sync.FirestoreConfig {
+project_id: "proj-auto-123",
+uid: "uid_auto",
+bearer_token: "",
+api_key: "AIzaSyAutoRefreshTest1234567890abcdef01",
+refresh_token: "ref_tok_1",
+base_url: "https://fs.mock.test",
+token_base_url: "https://token.mock.test",
+}
+provide {
+MockFirebaseHttp(replies),
+hemomnesis.store.MemoryStore.Sqlite("/auto_ref_mem.db"),
+hemomnesis.store.VaultStore.Sqlite("/auto_ref_vault.db"),
+hemomnesis.sync.RemoteSync.Firestore(fs_cfg),
+} {
+hemomnesis.store.MemoryStore.init()?
+hemomnesis.store.VaultStore.init()?
+let _ = hemomnesis.store.save("Local unsynced note", "work", "", true, "m_local_1", 1000)?
+
+let report = hemomnesis.sync.sync_memories()?
+assert report.pages_pulled == 1
+assert report.memories_created == 1
+assert report.memories_pushed == 1
+
+let reqs = MockHttpCtrl.recorded()
+assert reqs.len() == 3u64
+assert reqs[0u64].method == http.Method.Post
+assert reqs[0u64].url == "https://token.mock.test/v1/token?key=AIzaSyAutoRefreshTest1234567890abcdef01"
+assert reqs[0u64].body == "grant_type=refresh_token&refresh_token=ref_tok_1"
+
+assert reqs[1u64].method == http.Method.Get
+assert reqs[1u64].auth_header == "Bearer fresh_id_tok_1"
+
+assert reqs[2u64].method == http.Method.Patch
+assert reqs[2u64].auth_header == "Bearer fresh_id_tok_1"
+}
+}
+}
+
+test "firebase auto-refresh: 401 on pull and push refreshes token, retries once, and persists rotated refresh_token" {
+provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+let cfg_path = "/auto_rot/config.toml"
+hemomnesis.config.write_config_file(cfg_path.clone(), hemomnesis.config.FirebaseFileConfig {
+project_id: .Some("proj-rot-123"),
+api_key: .Some("AIzaSyRotateTest1234567890abcdefGHIJK01"),
+uid: .Some("uid_rot"),
+refresh_token: .Some("ref_old_secret_1"),
+})?
+
+let replies: Vec<MockHttpReply> = [
+// 1. Pull with expired static/cached token -> 401
+MockHttpReply { status: 401u16, body: "{\"error\":{\"code\":401,\"message\":\"UNAUTHENTICATED\"}}" },
+// 2. Refresh exchange returns fresh id_token + rotated refresh_token
+MockHttpReply {
+status: 200u16,
+body: "{\"id_token\":\"fresh_after_401\",\"refresh_token\":\"ref_rotated_secret_2\",\"user_id\":\"uid_rot\",\"expires_in\":\"3600\"}",
+},
+// 3. Retried pull succeeds with fresh token
+MockHttpReply { status: 200u16, body: "{}" },
+// 4. Push hits 401 (simulated revocation/expiry mid-sync)
+MockHttpReply { status: 401u16, body: "{\"error\":{\"code\":401,\"message\":\"UNAUTHENTICATED\"}}" },
+// 5. Refresh exchange uses rotated ref_rotated_secret_2 -> returns fresh_push_tok
+MockHttpReply {
+status: 200u16,
+body: "{\"id_token\":\"fresh_push_tok\",\"refresh_token\":\"ref_rotated_secret_2\",\"user_id\":\"uid_rot\",\"expires_in\":\"3600\"}",
+},
+// 6. Retried push succeeds
+MockHttpReply { status: 200u16, body: "{}" },
+]
+let fs_cfg = hemomnesis.sync.FirestoreConfig {
+project_id: "proj-rot-123",
+uid: "uid_rot",
+bearer_token: "expired_id_tok_0",
+api_key: "AIzaSyRotateTest1234567890abcdefGHIJK01",
+refresh_token: "ref_old_secret_1",
+config_path: cfg_path.clone(),
+base_url: "https://fs.mock.test",
+token_base_url: "https://token.mock.test",
+}
+provide {
+MockFirebaseHttp(replies),
+hemomnesis.store.MemoryStore.Sqlite("/rot_mem.db"),
+hemomnesis.store.VaultStore.Sqlite("/rot_vault.db"),
+hemomnesis.sync.RemoteSync.Firestore(fs_cfg),
+} {
+hemomnesis.store.MemoryStore.init()?
+hemomnesis.store.VaultStore.init()?
+let _ = hemomnesis.store.save("Push after 401 refresh", "default", "", true, "m_p1", 1000)?
+
+let report = hemomnesis.sync.sync_memories()?
+assert report.pages_pulled == 1
+assert report.memories_pushed == 1
+
+let reqs = MockHttpCtrl.recorded()
+assert reqs.len() == 6u64
+assert reqs[0u64].auth_header == "Bearer expired_id_tok_0"
+assert reqs[1u64].body == "grant_type=refresh_token&refresh_token=ref_old_secret_1"
+assert reqs[2u64].auth_header == "Bearer fresh_after_401"
+assert reqs[3u64].auth_header == "Bearer fresh_after_401"
+assert reqs[4u64].body == "grant_type=refresh_token&refresh_token=ref_rotated_secret_2"
+assert reqs[5u64].auth_header == "Bearer fresh_push_tok"
+}
+
+// Verify rotated refresh_token was persisted back to config.toml without altering other fields.
+let saved = hemomnesis.config.read_config_file(cfg_path)?
+assert saved is .Some(_)
+if saved is .Some(fc) {
+assert fc.project_id == .Some("proj-rot-123")
+assert fc.uid == .Some("uid_rot")
+assert fc.refresh_token == .Some("ref_rotated_secret_2")
+}
+}
+}
+
+test "firebase sync status: reports healthy, not-configured, 403 rules, 404 firestore, auth disabled, and invalid credentials without leaking secrets" {
+provide { std.sys.MemFs } {
+let secret_api_key = "AIzaSySuperSecretKey1234567890abcdef01"
+let secret_refresh = "AMf_SuperSecretRefreshToken_XYZ987"
+let secret_id_tok = "eyJ_SuperSecretIdToken_ABC123"
+
+let base_cfg = hemomnesis.types.Config {
+data_dir: "/st",
+memory_db_path: "/st/memory.db",
+vault_db_path: "/st/vault.db",
+firebase_project: .Some("my-status-proj"),
+firebase_api_key: .Some(secret_api_key.clone()),
+firebase_token: .None,
+firebase_uid: .Some("uid_status_42"),
+firebase_refresh_token: .Some(secret_refresh.clone()),
+firebase_base_url: "https://fs.mock.test",
+firebase_auth_base_url: "https://auth.mock.test",
+firebase_token_base_url: "https://token.mock.test",
+config_file_path: "/st/config.toml",
+config_from_file: true,
+}
+
+// 1. Not configured
+provide { MockFirebaseHttp([]) } {
+let empty_cfg = hemomnesis.types.Config {
+data_dir: "/empty",
+memory_db_path: "/empty/memory.db",
+vault_db_path: "/empty/vault.db",
+}
+let r = hemomnesis.sync.probe_sync_status(empty_cfg)
+assert !r.configured
+assert !r.ok
+assert r.hint.contains("hemomnesis sync setup")
+}
+
+// 2. Healthy status: shows project & uid, NEVER leaks api_key / refresh_token / id_token
+provide {
+MockFirebaseHttp([
+MockHttpReply { status: 200u16, body: "{\"id_token\":\"${secret_id_tok}\",\"refresh_token\":\"${secret_refresh}\",\"user_id\":\"uid_status_42\",\"expires_in\":\"3600\"}" },
+MockHttpReply { status: 200u16, body: "{}" },
+])
+} {
+let r = hemomnesis.sync.probe_sync_status(base_cfg.clone())
+assert r.configured
+assert r.ok
+assert r.auth_ok
+assert r.firestore_ok
+assert r.project_id == "my-status-proj"
+assert r.uid == "uid_status_42"
+let formatted = hemomnesis.sync.format_sync_status(r)
+assert formatted.contains("my-status-proj")
+assert formatted.contains("uid_status_42")
+assert !formatted.contains(secret_api_key)
+assert !formatted.contains(secret_refresh)
+assert !formatted.contains(secret_id_tok)
+}
+
+// 3. Rules not published -> HTTP 403
+provide {
+MockFirebaseHttp([
+MockHttpReply { status: 200u16, body: "{\"id_token\":\"${secret_id_tok}\",\"refresh_token\":\"${secret_refresh}\",\"user_id\":\"uid_status_42\",\"expires_in\":\"3600\"}" },
+MockHttpReply { status: 403u16, body: "{\"error\":{\"code\":403,\"status\":\"PERMISSION_DENIED\"}}" },
+])
+} {
+let r = hemomnesis.sync.probe_sync_status(base_cfg.clone())
+assert !r.ok
+assert r.auth_ok
+assert !r.firestore_ok
+assert r.summary.contains("403")
+assert r.hint.contains("firestore.rules")
+assert r.hint.contains("https://console.firebase.google.com/project/my-status-proj/firestore/rules")
+assert !r.hint.contains(secret_refresh)
+assert !r.hint.contains(secret_id_tok)
+}
+
+// 4. Firestore not created -> HTTP 404
+provide {
+MockFirebaseHttp([
+MockHttpReply { status: 200u16, body: "{\"id_token\":\"${secret_id_tok}\",\"refresh_token\":\"${secret_refresh}\",\"user_id\":\"uid_status_42\",\"expires_in\":\"3600\"}" },
+MockHttpReply { status: 404u16, body: "{\"error\":{\"code\":404,\"message\":\"The database (default) does not exist for project my-status-proj\"}}" },
+])
+} {
+let r = hemomnesis.sync.probe_sync_status(base_cfg.clone())
+assert !r.ok
+assert r.auth_ok
+assert !r.firestore_ok
+assert r.summary.contains("404")
+assert r.hint.contains("https://console.firebase.google.com/project/my-status-proj/firestore")
+}
+
+// 5. Auth disabled -> OPERATION_NOT_ALLOWED / CONFIGURATION_NOT_FOUND
+provide {
+MockFirebaseHttp([
+MockHttpReply { status: 400u16, body: "{\"error\":{\"code\":400,\"message\":\"CONFIGURATION_NOT_FOUND\"}}" },
+])
+} {
+let r = hemomnesis.sync.probe_sync_status(base_cfg.clone())
+assert !r.ok
+assert !r.auth_ok
+assert !r.firestore_ok
+assert r.hint.contains("https://console.firebase.google.com/project/my-status-proj/authentication/providers")
+assert !r.hint.contains(secret_api_key)
+assert !r.hint.contains(secret_refresh)
+}
+
+// 6. Invalid / revoked refresh token -> INVALID_REFRESH_TOKEN
+provide {
+MockFirebaseHttp([
+MockHttpReply { status: 400u16, body: "{\"error\":{\"code\":400,\"message\":\"INVALID_REFRESH_TOKEN\"}}" },
+])
+} {
+let r = hemomnesis.sync.probe_sync_status(base_cfg.clone())
+assert !r.ok
+assert !r.auth_ok
+assert r.hint.contains("hemomnesis sync setup")
+assert !r.hint.contains(secret_refresh)
+assert !r.hint.contains(secret_api_key)
+}
+
+// 7. Invalid API key -> API_KEY_INVALID
+provide {
+MockFirebaseHttp([
+MockHttpReply { status: 400u16, body: "{\"error\":{\"code\":400,\"message\":\"API key not valid. Please pass a valid API key.\"}}" },
+])
+} {
+let r = hemomnesis.sync.probe_sync_status(base_cfg)
+assert !r.ok
+assert !r.auth_ok
+assert r.hint.contains("https://console.firebase.google.com/project/my-status-proj/settings/general")
+assert !r.hint.contains(secret_api_key)
+}
+}
+}
+
+test "firebase sync setup wizard: validates inputs, falls back on EMAIL_EXISTS, saves config without password, and never leaks secrets" {
+provide {
+std.sys.MemFs,
+std.sys.Stdio.Capture,
+MockNonTty,
+std.sys.Env.Empty,
+std.sys.Process.Test,
+} {
+let api_key = "AIzaSyWizardKey1234567890abcdefGHIJKLM01"
+let password = "SuperSecretWizardPass99!"
+let refresh_tok = "AMf_WizardRefreshToken_999"
+let id_tok = "eyJ_WizardIdToken_888"
+
+// Scripted stdin:
+//   Step 1: bad project id -> valid project id
+//   Step 2: Enter
+//   Step 3: Enter
+//   Step 4: bad api key -> valid api key
+//   Step 5: 'c' (create), bad email -> valid email, short pass -> valid pass
+//   Step 6: Enter (manual Console paste since Env.Empty has no PATH/firebase CLI)
+let input_lines = "BAD_ID\nmy-wizard-proj\n\n\nnot-a-key\n${api_key}\nc\nnot-an-email\nalice@example.com\n123\n${password}\n\n"
+std.sys.Stdio.Capture.feed_text(input_lines)
+
+let replies: Vec<MockHttpReply> = [
+// 1. signUp returns EMAIL_EXISTS -> wizard automatically falls back to signInWithPassword
+MockHttpReply { status: 400u16, body: "{\"error\":{\"code\":400,\"message\":\"EMAIL_EXISTS\"}}" },
+// 2. signInWithPassword succeeds
+MockHttpReply {
+status: 200u16,
+body: "{\"idToken\":\"${id_tok}\",\"refreshToken\":\"${refresh_tok}\",\"localId\":\"uid_wizard_7\",\"expiresIn\":\"3600\"}",
+},
+// 3. Final verification: securetoken refresh succeeds
+MockHttpReply {
+status: 200u16,
+body: "{\"id_token\":\"${id_tok}\",\"refresh_token\":\"${refresh_tok}\",\"user_id\":\"uid_wizard_7\",\"expires_in\":\"3600\"}",
+},
+// 4. Final verification: Firestore read probe returns 200 OK
+MockHttpReply { status: 200u16, body: "{}" },
+]
+
+let cfg = hemomnesis.types.Config {
+data_dir: "/wizard_home",
+memory_db_path: "/wizard_home/memory.db",
+vault_db_path: "/wizard_home/vault.db",
+firebase_base_url: "https://fs.mock.test",
+firebase_auth_base_url: "https://auth.mock.test",
+firebase_token_base_url: "https://token.mock.test",
+}
+
+provide { MockFirebaseHttp(replies) } {
+let code = hemomnesis.setup.run_sync_setup(cfg)
+assert code == 0u8
+
+let reqs = MockHttpCtrl.recorded()
+assert reqs.len() == 4u64
+assert reqs[0u64].url.contains("accounts:signUp?key=")
+assert reqs[1u64].url.contains("accounts:signInWithPassword?key=")
+assert reqs[2u64].url.contains("/v1/token?key=")
+assert reqs[3u64].url.contains("/users/uid_wizard_7/hemomnesis_memories?pageSize=1")
+}
+
+// Verify stdout guided every step with exact Firebase Console links and never leaked secrets.
+let out = std.sys.Stdio.Capture.stdout_text()?
+assert out.contains("https://console.firebase.google.com/")
+assert out.contains("https://console.firebase.google.com/project/my-wizard-proj/authentication/providers")
+assert out.contains("https://console.firebase.google.com/project/my-wizard-proj/firestore")
+assert out.contains("https://console.firebase.google.com/project/my-wizard-proj/settings/general")
+assert out.contains("https://console.firebase.google.com/project/my-wizard-proj/firestore/rules")
+assert out.contains("Invalid value:")
+assert out.contains("Invalid password:")
+assert out.contains("UID: uid_wizard_7")
+assert out.contains("Setup complete!")
+assert !out.contains(password)
+assert !out.contains(refresh_tok)
+assert !out.contains(id_tok)
+assert !out.contains(api_key)
+
+// Verify config.toml was saved cleanly and NEVER contains password or id_token.
+let raw_toml = std.sys.Fs.read_text("/wizard_home/config.toml")?
+assert !raw_toml.contains(password)
+assert !raw_toml.contains(id_tok)
+let parsed = hemomnesis.config.parse_config_toml(raw_toml)?
+assert parsed.project_id == .Some("my-wizard-proj")
+assert parsed.api_key == .Some(api_key)
+assert parsed.uid == .Some("uid_wizard_7")
+assert parsed.refresh_token == .Some(refresh_tok)
+}
+}
+
+test "cli parsing: sync, sync setup, and sync status subcommands" {
+let c_sync = cli.parse<hemomnesis.Command>(["sync"])?
+assert match c_sync {
+hemomnesis.Command.Sync { action: .None } => true
+_ => false
+}
+let c_setup = cli.parse<hemomnesis.Command>(["sync", "setup"])?
+assert match c_setup {
+hemomnesis.Command.Sync { action: .Some(hemomnesis.SyncAction.Setup) } => true
+_ => false
+}
+let c_status = cli.parse<hemomnesis.Command>(["sync", "status"])?
+assert match c_status {
+hemomnesis.Command.Sync { action: .Some(hemomnesis.SyncAction.Status) } => true
+_ => false
+}
+assert (try { cli.parse<hemomnesis.Command>(["sync", "bogus"])? }).is_err()
+}
+
+test "embedded firestore rules constant matches firebase/firestore.rules file" {
+provide { std.sys.Host } {
+let disk_rules = std.sys.Fs.read_text("firebase/firestore.rules")?
+assert disk_rules.trim() == hemomnesis.setup.FIRESTORE_RULES_CONTENT.trim()
+}
+}
