@@ -179,7 +179,8 @@ pub uncanonical_vocab_count: i64,
 pub tombstone_count: i64 = 0,
 }
 
-/// Runtime configuration resolved from environment variables or CLI flags.
+/// Runtime configuration resolved from environment variables and $HEMOMNESIS_DIR/config.toml
+/// (precedence: env > config.toml > defaults).
 @derive(Eq, Show)
 pub struct Config {
 pub data_dir: str,
@@ -189,6 +190,17 @@ pub firebase_project: Option<str> = .None,
 pub firebase_api_key: Option<str> = .None,
 pub firebase_token: Option<str> = .None,
 pub firebase_uid: Option<str> = .None,
+pub firebase_refresh_token: Option<str> = .None,
+pub firebase_base_url: str = "https://firestore.googleapis.com",
+pub firebase_auth_base_url: str = "https://identitytoolkit.googleapis.com",
+pub firebase_token_base_url: str = "https://securetoken.googleapis.com",
+pub config_file_path: str = "",
+pub config_from_file: bool = false,
+pub project_from_env: bool = false,
+pub uid_from_env: bool = false,
+pub api_key_from_env: bool = false,
+pub token_from_env: bool = false,
+pub refresh_token_from_env: bool = false,
 }
 
 /// A single memory delta exchanged during Firestore synchronization.

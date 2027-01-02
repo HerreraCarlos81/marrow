@@ -1,0 +1,502 @@
+namespace hemomnesis.setup
+
+/// Exact Firestore security rules matching `firebase/firestore.rules` in this repository.
+/// Embedded here so `hemomnesis sync setup` works from any working directory.
+pub const FIRESTORE_RULES_CONTENT: str = r#"rules_version = '2';
+
+// Deploy with: firebase deploy --only firestore:rules
+// Isolates every user's synced memory deltas strictly under users/{uid}/hemomnesis_memories.
+// Base62 vocabulary and vault.db are strictly local and NEVER synced to Firestore.
+service cloud.firestore {
+match /databases/{database}/documents {
+match /users/{userId} {
+// Memory deltas (id, namespace, tags, faithful sanitized content, updated_at, deleted tombstone).
+// Hard deletes are disallowed so deletions propagate as tombstones and cannot be resurrected.
+match /hemomnesis_memories/{memoryId} {
+allow read: if request.auth != null && request.auth.uid == userId;
+allow create, update: if request.auth != null
+&& request.auth.uid == userId
+&& request.resource.data.id is string
+&& request.resource.data.namespace is string
+&& request.resource.data.tags is string
+&& request.resource.data.content is string
+&& request.resource.data.updated_at is int
+&& request.resource.data.deleted is bool;
+allow delete: if false;
+}
+}
+}
+}
+"#
+
+priv fn write_line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+std.sys.Stdio.write_out("${s}\n")?
+}
+
+priv fn prompt_line(mut reader: std.io.StdinLineReader, prompt: str) -> Option<str>
+needs { std.sys.Stdio }
+fails { std.sys.IoError, std.Malformed, std.io.TooLong }
+{
+std.sys.Stdio.write_out(prompt)?
+match reader.next_line()? {
+.Some(line) => {
+let no_cr = line.strip_suffix("\r") ?? line.clone()
+.Some(no_cr)
+}
+.None => .None
+}
+}
+
+/// Prompts for a password without echoing on an interactive TTY, falling back to
+/// `StdinLineReader` when stdin is non-interactive (piped input or tests).
+/// Never logs or echoes the password.
+priv fn prompt_password(mut reader: std.io.StdinLineReader, prompt: str) -> Option<str>
+needs { std.sys.Stdio, std.sys.Tty }
+fails { std.sys.IoError, std.Malformed, std.io.TooLong }
+{
+let tty_res = try {
+std.sys.Tty.prompt_no_echo(prompt.clone(), 1024u64)?
+}
+match tty_res {
+.Ok(bytes) => {
+let s = bytes.into_str_lossy()
+.Some(s)
+}
+.Err(err) => {
+// On Ctrl-C or EOF on a real TTY, abort cleanly instead of falling back.
+if err.kind == std.sys.IoKind.UnexpectedEof {
+return .None
+}
+if err.kind == (std.sys.IoKind.Other { code: std.os.EINTR }) {
+return .None
+}
+// Non-TTY stdin (piped / automated test): fall back to line reader.
+prompt_line(mut reader, prompt)?
+}
+}
+}
+
+priv fn prompt_validated(
+mut reader: std.io.StdinLineReader,
+prompt: str,
+validator: |str| -> Result<str, str>,
+) -> Option<str>
+needs { std.sys.Stdio }
+fails { std.sys.IoError, std.Malformed, std.io.TooLong }
+{
+while true {
+let raw_opt = prompt_line(mut reader, prompt.clone())?
+match raw_opt {
+.None => return .None
+.Some(raw) => {
+match validator(raw) {
+.Ok(valid) => return .Some(valid)
+.Err(reason) => {
+write_line("  Invalid value: ${reason}")?
+}
+}
+}
+}
+}
+.None
+}
+
+priv fn prompt_valid_password(mut reader: std.io.StdinLineReader) -> Option<str>
+needs { std.sys.Stdio, std.sys.Tty }
+fails { std.sys.IoError, std.Malformed, std.io.TooLong }
+{
+while true {
+let raw_opt = prompt_password(mut reader, "Password (min 6 chars, hidden): ")?
+match raw_opt {
+.None => return .None
+.Some(raw) => {
+match hemomnesis.config.validate_password(raw) {
+.Ok(valid) => return .Some(valid)
+.Err(reason) => {
+write_line("  Invalid password: ${reason}")?
+}
+}
+}
+}
+}
+.None
+}
+
+priv fn prompt_enter(mut reader: std.io.StdinLineReader, prompt: str) -> bool
+needs { std.sys.Stdio }
+fails { std.sys.IoError, std.Malformed, std.io.TooLong }
+{
+prompt_line(mut reader, prompt)? is .Some(_)
+}
+
+priv fn is_yes_default(ans: str) -> bool {
+let low = std.text.ascii_lower_str(ans.trim())
+low.len() == 0u64 || low == "y" || low == "yes" || low == "s" || low == "sim"
+}
+
+priv fn deploy_rules_via_firebase_cli(
+firebase_bin: str,
+project_id: str,
+data_dir: str,
+) -> Result<str, str>
+needs { std.sys.Fs, std.sys.Process }
+{
+let rules_path = "${data_dir}/.tmp_hemomnesis_firestore.rules"
+let cfg_path = "${data_dir}/.tmp_hemomnesis_firebase.json"
+let fb_json = "{\"firestore\":{\"rules\":\".tmp_hemomnesis_firestore.rules\"}}"
+
+let w1 = try { std.sys.Fs.write(rules_path.clone(), std.bytes.of_str(FIRESTORE_RULES_CONTENT))? }
+if w1 is .Err(_) {
+return .Err("Could not write temporary firestore.rules file in ${data_dir}.")
+}
+let w2 = try { std.sys.Fs.write(cfg_path.clone(), std.bytes.of_str(fb_json))? }
+if w2 is .Err(_) {
+let _ = try { std.sys.Fs.remove(rules_path)? } catch { _ => () }
+return .Err("Could not write temporary firebase.json file in ${data_dir}.")
+}
+
+let cmd = std.sys.Command {
+program: firebase_bin.clone(),
+args: [
+"deploy",
+"--only",
+"firestore:rules",
+"--project",
+project_id.clone(),
+"--config",
+cfg_path.clone(),
+"--non-interactive",
+],
+cwd: data_dir.clone(),
+stdout: std.sys.Stream.Capture,
+stderr: std.sys.Stream.Capture,
+timeout_ns: 60_000_000_000u64,
+}
+let run_res: Result<str, str> = try {
+let out = std.sys.Process.run(cmd)?
+Result<str, str>.Ok(out.stdout)
+} catch {
+std.sys.Nonzero { .. } => Result<str, str>.Err("`firebase deploy --only firestore:rules` exited with an error (you may need to run `firebase login` first).")
+std.sys.IoError { .. } => Result<str, str>.Err("Could not execute `firebase` CLI.")
+}
+
+let _ = try { std.sys.Fs.remove(rules_path)? } catch { _ => () }
+let _ = try { std.sys.Fs.remove(cfg_path)? } catch { _ => () }
+
+run_res
+}
+
+priv fn show_manual_rules_instructions(project_id: str)
+needs { std.sys.Stdio }
+fails { std.sys.IoError }
+{
+let rules_url = hemomnesis.sync.firebase_console_rules_url(project_id)
+write_line("  Open Firestore Rules in the Firebase Console:")?
+write_line("    ${rules_url}")?
+write_line("  Replace the entire editor contents with the rules below (from firebase/firestore.rules),")?
+write_line("  then click [Publish]:")?
+write_line("")?
+write_line("----- BEGIN firebase/firestore.rules -----")?
+std.sys.Stdio.write_out(FIRESTORE_RULES_CONTENT)?
+write_line("----- END firebase/firestore.rules -----")?
+write_line("")?
+}
+
+/// Interactive step-by-step wizard for `hemomnesis sync setup` (BYO Firebase, Spark free tier).
+///
+/// Auth design: uses Email/Password (not Anonymous) so the same UID works across multiple
+/// devices and remains recoverable if `config.toml` is ever lost. Password is NEVER saved;
+/// only `project_id`, `api_key`, `uid`, and the durable `refresh_token` are written to
+/// `$HEMOMNESIS_DIR/config.toml` with POSIX `0600` permissions.
+pub fn run_sync_setup(cfg: hemomnesis.types.Config) -> u8
+needs {
+std.sys.Stdio,
+std.sys.Tty,
+std.sys.Fs,
+std.sys.Env,
+std.sys.Process,
+http.Client,
+}
+{
+try {
+let reader = std.io.StdinLineReader.new(.{})
+let data_dir = cfg.data_dir.clone()
+let config_path = hemomnesis.config.config_file_path(data_dir.clone())
+
+write_line("============================================================")?
+write_line(" Hemomnesis Firebase Sync Setup (BYO Firebase, ~5 minutes)")?
+write_line("============================================================")?
+write_line("Your data lives ONLY in your own Firebase project (free Spark plan).")?
+write_line("There is NO Hemomnesis server in the middle.")?
+write_line("Auth method: Email/Password (same UID across devices, recoverable).")?
+write_line("Security: your password is NEVER saved; only a refresh token is stored")?
+write_line("in ${config_path} with 0600 permissions (auto-refreshes ID tokens).")?
+write_line("")?
+
+// Step 1: Create Firebase project & paste Project ID.
+write_line("Step 1/6: Create a Firebase project (free Spark plan)")?
+write_line("  1. Open: ${hemomnesis.sync.firebase_console_home_url()}")?
+write_line("  2. Click 'Create a Firebase project' (or 'Add project').")?
+write_line("  3. Enter a name (e.g. my-hemomnesis), optionally disable Google Analytics,")?
+write_line("     and click 'Create project'. Spark plan is free (no credit card required).")?
+write_line("  4. Copy your Project ID (shown under the project name, e.g. my-hemomnesis-123).")?
+let project_opt = prompt_validated(mut reader, "Paste Project ID: ", |s: str| {
+hemomnesis.config.validate_project_id(s)
+})?
+let .Some(project_id) = project_opt else {
+write_line("Setup cancelled.")?
+return 1u8
+}
+write_line("  OK: project_id = ${project_id}")?
+write_line("")?
+
+// Step 2: Enable Authentication (Email/Password).
+write_line("Step 2/6: Enable Authentication (Email/Password)")?
+write_line("  1. Open: ${hemomnesis.sync.firebase_console_auth_url(project_id.clone())}")?
+write_line("  2. If first time, click 'Get started'.")?
+write_line("  3. Under 'Sign-in method', click 'Email/Password'.")?
+write_line("  4. Toggle 'Enable' ON (leave 'Email link' OFF) and click 'Save'.")?
+if !prompt_enter(mut reader, "Press Enter once Email/Password authentication is enabled...")? {
+write_line("Setup cancelled.")?
+return 1u8
+}
+write_line("")?
+
+// Step 3: Create Cloud Firestore database.
+write_line("Step 3/6: Create Cloud Firestore database")?
+write_line("  1. Open: ${hemomnesis.sync.firebase_console_firestore_url(project_id.clone())}")?
+write_line("  2. Click 'Create database'.")?
+write_line("  3. Pick a region close to you and choose 'Start in production mode'.")?
+write_line("  4. Click 'Create' and wait a few seconds for provisioning.")?
+if !prompt_enter(mut reader, "Press Enter once Firestore database is created...")? {
+write_line("Setup cancelled.")?
+return 1u8
+}
+write_line("")?
+
+// Step 4: Register Web App & copy Web API Key.
+write_line("Step 4/6: Register a Web App to get your Web API Key")?
+write_line("  1. Open: ${hemomnesis.sync.firebase_console_settings_url(project_id.clone())}")?
+write_line("  2. Scroll to 'Your apps' and click the Web icon '</>'.")?
+write_line("  3. Enter nickname 'hemomnesis' (leave Hosting unchecked) and click 'Register app'.")?
+write_line("  4. Copy the `apiKey` value (starts with 'AIza...').")?
+let api_key_opt = prompt_validated(mut reader, "Paste Web API Key (AIza...): ", |s: str| {
+hemomnesis.config.validate_api_key(s)
+})?
+let .Some(api_key) = api_key_opt else {
+write_line("Setup cancelled.")?
+return 1u8
+}
+write_line("  OK: Web API Key format validated (value hidden).")?
+write_line("")?
+
+// Step 5: Sign up or Sign in via Firebase Auth REST API.
+write_line("Step 5/6: Create or sign in to your Firebase user (Email/Password)")?
+write_line("  Use 'c' on your first device, or 's' on additional devices to share the same UID.")?
+write_line("  Your password is sent directly to Firebase Auth and is NEVER saved locally.")?
+
+let session_opt: Option<hemomnesis.sync.AuthSession> = .None
+let auth_done = false
+while !auth_done {
+let mode_opt = prompt_line(mut reader, "Account mode: [c] create new user, [s] sign in to existing (default: c): ")?
+let .Some(mode_raw) = mode_opt else {
+write_line("Setup cancelled.")?
+return 1u8
+}
+let mode_low = std.text.ascii_lower_str(mode_raw.trim())
+let sign_in_only = mode_low == "s" || mode_low == "sign" || mode_low == "signin" || mode_low == "sign-in" || mode_low == "login"
+
+let email_opt = prompt_validated(mut reader, "Email: ", |s: str| {
+hemomnesis.config.validate_email(s)
+})?
+let .Some(email) = email_opt else {
+write_line("Setup cancelled.")?
+return 1u8
+}
+
+let pass_opt = prompt_valid_password(mut reader)?
+let .Some(password) = pass_opt else {
+write_line("Setup cancelled.")?
+return 1u8
+}
+
+let auth_res: Result<hemomnesis.sync.AuthSession, hemomnesis.types.HemomnesisError> = if sign_in_only {
+try {
+hemomnesis.sync.firebase_sign_in(
+cfg.firebase_auth_base_url.clone(),
+project_id.clone(),
+api_key.clone(),
+email.clone(),
+password.clone(),
+)?
+}
+} else {
+let first = try {
+hemomnesis.sync.firebase_sign_up(
+cfg.firebase_auth_base_url.clone(),
+project_id.clone(),
+api_key.clone(),
+email.clone(),
+password.clone(),
+)?
+}
+match first {
+.Ok(s) => .Ok(s)
+.Err(err) => {
+let is_exists = match err.clone() {
+hemomnesis.types.HemomnesisError.Sync { message } => message.contains("EMAIL_EXISTS")
+_ => false
+}
+if is_exists {
+write_line("  Account already exists — signing in with the same credentials...")?
+try {
+hemomnesis.sync.firebase_sign_in(
+cfg.firebase_auth_base_url.clone(),
+project_id.clone(),
+api_key.clone(),
+email.clone(),
+password.clone(),
+)?
+}
+} else {
+.Err(err)
+}
+}
+}
+}
+
+match auth_res {
+.Ok(sess) => {
+write_line("  Authenticated! UID: ${sess.uid}")?
+session_opt = .Some(sess)
+auth_done = true
+}
+.Err(err) => {
+let err_msg = match err {
+hemomnesis.types.HemomnesisError.Sync { message } => message
+hemomnesis.types.HemomnesisError.Serialization { message } => message
+hemomnesis.types.HemomnesisError.Config { message } => message
+_ => "Authentication failed."
+}
+write_line("  Auth error: ${err_msg}")?
+if err_msg.contains("API key") {
+let reenter_opt = prompt_line(mut reader, "Re-enter Web API Key now? [Y/n]: ")?
+if reenter_opt is .Some(ans) {
+if is_yes_default(ans) {
+let new_key_opt = prompt_validated(mut reader, "Paste Web API Key (AIza...): ", |s: str| {
+hemomnesis.config.validate_api_key(s)
+})?
+if new_key_opt is .Some(nk) {
+api_key = nk
+}
+}
+}
+}
+let retry_opt = prompt_line(mut reader, "Retry authentication? [Y/n]: ")?
+match retry_opt {
+.Some(ans) => {
+if !is_yes_default(ans) {
+write_line("Setup cancelled.")?
+return 1u8
+}
+}
+.None => {
+write_line("Setup cancelled.")?
+return 1u8
+}
+}
+}
+}
+}
+
+let .Some(session) = session_opt else {
+write_line("Setup cancelled.")?
+return 1u8
+}
+
+// Save durable credentials immediately (mode 0600, password NEVER saved).
+let file_cfg = hemomnesis.config.FirebaseFileConfig {
+project_id: .Some(project_id.clone()),
+api_key: .Some(api_key.clone()),
+uid: .Some(session.uid.clone()),
+refresh_token: .Some(session.refresh_token.clone()),
+base_url: if cfg.firebase_base_url != hemomnesis.config.DEFAULT_FIRESTORE_BASE_URL { .Some(cfg.firebase_base_url.clone()) } else { .None },
+auth_base_url: if cfg.firebase_auth_base_url != hemomnesis.config.DEFAULT_AUTH_BASE_URL { .Some(cfg.firebase_auth_base_url.clone()) } else { .None },
+token_base_url: if cfg.firebase_token_base_url != hemomnesis.config.DEFAULT_TOKEN_BASE_URL { .Some(cfg.firebase_token_base_url.clone()) } else { .None },
+}
+let save_res = try { hemomnesis.config.write_config_file(config_path.clone(), file_cfg)? }
+match save_res {
+.Ok(_) => {
+write_line("  Saved durable config to ${config_path} (permissions 0600; password NOT saved).")?
+}
+.Err(err) => {
+std.sys.Stdio.eprintln("error: failed to save ${config_path}: $err")
+return 1u8
+}
+}
+write_line("")?
+
+// Step 6: Publish Firestore security rules.
+write_line("Step 6/6: Publish Firestore security rules (firebase/firestore.rules)")?
+let deployed_cli = false
+let fb_cli = std.sys.which("firebase", std.sys.WhichMode.BinaryOnly)
+if fb_cli is .Some(fb_path) {
+write_line("  Detected Firebase CLI at ${fb_path}.")?
+let ans_opt = prompt_line(mut reader, "Deploy firestore.rules automatically with Firebase CLI? [Y/n]: ")?
+if ans_opt is .Some(ans) {
+if is_yes_default(ans) {
+match deploy_rules_via_firebase_cli(fb_path.clone(), project_id.clone(), data_dir.clone()) {
+.Ok(_) => {
+write_line("  Firestore security rules deployed via Firebase CLI!")?
+deployed_cli = true
+}
+.Err(reason) => {
+write_line("  Automatic CLI deploy did not succeed: ${reason}")?
+write_line("  Falling back to manual Console paste:")?
+}
+}
+}
+}
+}
+if !deployed_cli {
+show_manual_rules_instructions(project_id.clone())?
+if !prompt_enter(mut reader, "Press Enter after clicking Publish in the Firebase Console...")? {
+write_line("Rules step skipped; you can publish them later and verify with `hemomnesis sync status`.")?
+}
+}
+write_line("")?
+
+// Final live check using the saved config.
+write_line("Verifying authentication and Firestore access...")?
+let verify_cfg = hemomnesis.types.Config {
+data_dir: data_dir.clone(),
+memory_db_path: cfg.memory_db_path.clone(),
+vault_db_path: cfg.vault_db_path.clone(),
+firebase_project: .Some(project_id),
+firebase_api_key: .Some(api_key),
+firebase_token: .None,
+firebase_uid: .Some(session.uid),
+firebase_refresh_token: .Some(session.refresh_token),
+firebase_base_url: cfg.firebase_base_url.clone(),
+firebase_auth_base_url: cfg.firebase_auth_base_url.clone(),
+firebase_token_base_url: cfg.firebase_token_base_url.clone(),
+config_file_path: config_path,
+config_from_file: true,
+}
+let status_report = hemomnesis.sync.probe_sync_status(verify_cfg)
+std.sys.Stdio.write_out(hemomnesis.sync.format_sync_status(status_report.clone()))?
+if status_report.ok {
+write_line("")?
+write_line("Setup complete! Run `hemomnesis sync` anytime (ID tokens refresh automatically).")?
+0u8
+} else {
+write_line("")?
+write_line("Credentials are saved. Fix the issue above and re-verify with `hemomnesis sync status`.")?
+1u8
+}
+} catch {
+std.sys.IoError { .. } => { std.sys.Stdio.eprintln("error: io error during setup"); 1u8 }
+std.Malformed { .. } => { std.sys.Stdio.eprintln("error: malformed UTF-8 input during setup"); 1u8 }
+std.io.TooLong { .. } => { std.sys.Stdio.eprintln("error: input line too long"); 1u8 }
+}
+}

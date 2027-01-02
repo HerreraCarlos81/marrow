@@ -1,5 +1,14 @@
 namespace hemomnesis
 
+/// Optional action for `hemomnesis sync [setup|status]`.
+@derive(cli.Value, Eq, Show)
+pub enum SyncAction {
+/// Guided interactive setup wizard for your own Firebase project (free Spark plan).
+Setup,
+/// Show configured project/UID (no secrets) and test Auth + Firestore access.
+Status,
+}
+
 /// Declarative CLI for Hemomnesis (hemomnesis mcp, hemomnesis save, hemomnesis search, ...).
 @derive(cli.Command)
 @cli.Command(name: "hemomnesis", about: "Compact Base62 memory for AI agents, written in Blood.")
@@ -54,22 +63,11 @@ VaultReveal {
 ref_id: str,
 },
 
-/// Sync memories with Firebase Firestore as paginated deltas (vocabulary and vault stay strictly local).
-Sync,
-}
-
-priv fn load_config() -> hemomnesis.types.Config needs { std.sys.Env } {
-let home = std.sys.Env.var("HOME") ?? "."
-let data_dir = std.sys.Env.var("HEMOMNESIS_DIR") ?? "${home}/.hemomnesis"
-hemomnesis.types.Config {
-data_dir: data_dir.clone(),
-memory_db_path: "${data_dir}/memory.db",
-vault_db_path: "${data_dir}/vault.db",
-firebase_project: std.sys.Env.var("HEMOMNESIS_FIREBASE_PROJECT"),
-firebase_api_key: std.sys.Env.var("HEMOMNESIS_FIREBASE_API_KEY"),
-firebase_token: std.sys.Env.var("HEMOMNESIS_FIREBASE_TOKEN"),
-firebase_uid: std.sys.Env.var("HEMOMNESIS_FIREBASE_UID"),
-}
+/// Sync memories with Firebase Firestore, or run `sync setup` / `sync status`.
+Sync {
+@cli.Command(positional: true, help: "Optional action: setup (guided wizard) or status (verify connection); omit to sync")
+action: Option<SyncAction> = .None,
+},
 }
 
 priv fn run_command(cmd: Command) -> u8
@@ -155,7 +153,7 @@ return 1
 }
 }
 }
-Command.Sync => {
+Command.Sync { .. } => {
 let report = hemomnesis.sync.sync_memories()?
 std.sys.Stdio.write_out("Firebase Sync Complete\n")?
 std.sys.Stdio.write_out("  pages / deltas pulled  : ${report.pages_pulled} / ${report.deltas_pulled}\n")?
@@ -184,18 +182,54 @@ std.io.TooLong { .. } => { std.sys.Stdio.eprintln("error: input line too long");
 
 pub fn main() -> u8 {
 provide { std.sys.Host } {
-let cfg = load_config()
-let _ = try { std.sys.Fs.make_dir_all(cfg.data_dir.clone())? } catch { e => () }
 let cmd = try { cli.parse<Command>(std.os.args())? } catch { e => return cli.report(e) }
+let cfg = match try { hemomnesis.config.load_runtime_config()? } {
+.Ok(c) => c
+.Err(err) => {
+match err {
+hemomnesis.types.HemomnesisError.Config { message } => std.sys.Stdio.eprintln("error: ${message}")
+hemomnesis.types.HemomnesisError.Io { message } => std.sys.Stdio.eprintln("error: ${message}")
+_ => std.sys.Stdio.eprintln("error: failed to load configuration")
+}
+return 1u8
+}
+}
+let _ = try { std.sys.Fs.make_dir_all(cfg.data_dir.clone())? } catch { _ => () }
 
-// Wire either Firebase online mode or offline Noop mode at compile-time boundary.
-match (cfg.firebase_project, cfg.firebase_token, cfg.firebase_uid) {
-(.Some(project_id), .Some(bearer_token), .Some(uid)) => {
+// Handle `hemomnesis sync setup` and `hemomnesis sync status` directly before opening SQLite.
+match cmd.clone() {
+Command.Sync { action: .Some(SyncAction.Setup) } => {
+return provide { http.Client.Host, tls.Unaudited } {
+hemomnesis.setup.run_sync_setup(cfg)
+}
+}
+Command.Sync { action: .Some(SyncAction.Status) } => {
+return provide { http.Client.Host, tls.Unaudited } {
+let report = hemomnesis.sync.probe_sync_status(cfg)
+let _ = try { std.sys.Stdio.write_out(hemomnesis.sync.format_sync_status(report.clone()))? } catch { _ => () }
+if report.ok { 0u8 } else { 1u8 }
+}
+}
+_ => ()
+}
+
+// Wire either Firebase online mode (static token or auto-refreshing refresh_token) or offline Noop mode.
+if hemomnesis.config.is_firebase_sync_configured(cfg.clone()) {
+let persist_path = if cfg.config_from_file && !cfg.refresh_token_from_env {
+cfg.config_file_path.clone()
+} else {
+""
+}
 let fs_cfg = hemomnesis.sync.FirestoreConfig {
-project_id,
-uid,
-bearer_token,
-base_url: std.sys.Env.var("HEMOMNESIS_FIREBASE_BASE_URL") ?? "https://firestore.googleapis.com",
+project_id: cfg.firebase_project.clone() ?? "",
+uid: cfg.firebase_uid.clone() ?? "",
+bearer_token: cfg.firebase_token.clone() ?? "",
+api_key: cfg.firebase_api_key.clone() ?? "",
+refresh_token: cfg.firebase_refresh_token.clone() ?? "",
+config_path: persist_path,
+base_url: cfg.firebase_base_url.clone(),
+auth_base_url: cfg.firebase_auth_base_url.clone(),
+token_base_url: cfg.firebase_token_base_url.clone(),
 }
 provide {
 hemomnesis.store.MemoryStore.Sqlite(cfg.memory_db_path),
@@ -206,15 +240,13 @@ tls.Unaudited,
 } {
 run_command(cmd)
 }
-}
-_ => {
+} else {
 provide {
 hemomnesis.store.MemoryStore.Sqlite(cfg.memory_db_path),
 hemomnesis.store.VaultStore.Sqlite(cfg.vault_db_path),
 hemomnesis.sync.RemoteSync.Noop,
 } {
 run_command(cmd)
-}
 }
 }
 }

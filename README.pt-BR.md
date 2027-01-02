@@ -158,6 +158,9 @@ hemomnesis list --ns global --limit 20
 hemomnesis delete m_xxxxxxxx
 hemomnesis vault-reveal '{{v:a_xxxxxxxx}}'       # só quando precisar do segredo
 hemomnesis stats
+hemomnesis sync setup                            # wizard guiado BYO Firebase (~5 min)
+hemomnesis sync status                           # testa auth + regras do Firestore (sem segredos)
+hemomnesis sync                                  # sincroniza deltas (renova ID token automaticamente)
 ```
 
 ## Como funciona
@@ -236,16 +239,95 @@ Base62 ou segredos do cofre.
   sincronizar. Bancos SQLite `memory.db` locais migram automaticamente de
   forma idempotente (adicionando a coluna `deleted`).
 
+## Configuração do sync (5 minutos, seu próprio Firebase)
+
+O Hemomnesis é open source no modelo **BYO Firebase (Traga Seu Próprio
+Firebase)**: **não existe nenhum servidor do projeto no meio** — o binário
+conversa diretamente com o **seu próprio projeto Firebase**, então suas
+memórias sincronizadas ficam exclusivamente na sua conta Firebase (enquanto
+`vault.db` e o vocabulário Base62 local nunca saem da sua máquina).
+
+- **Custo:** roda no **plano Spark gratuito** do Firebase (sem cartão de
+  crédito para Authentication por E-mail/Senha e cota gratuita do Cloud
+  Firestore).
+- **Wizard nativo na CLI:** `hemomnesis sync setup` roda diretamente no binário
+  Blood (usando `StdinLineReader` e `std.sys.Tty.prompt_no_echo` para leitura
+  oculta de senha — sem precisar de script acompanhante).
+- **Por que E-mail/Senha:** autenticação anônima perde permanentemente o acesso
+  às memórias em `users/{uid}/hemomnesis_memories` se o `refresh_token` local
+  sumir, e não permite conectar um segundo dispositivo ao mesmo `uid`. Com
+  E-mail/Senha você obtém o mesmo `uid` em várias máquinas e recupera o acesso
+  facilmente se apagar o `config.toml`, sem servidor de callback OAuth.
+
+Rode o assistente guiado:
+
+```sh
+hemomnesis sync setup
+```
+
+O wizard exibe os links exatos do Console Firebase, explica onde clicar em cada
+etapa e valida imediatamente os valores colados:
+
+1. **Criar projeto Firebase (plano Spark grátis)** em
+   `https://console.firebase.google.com/` e colar o **Project ID**.
+2. **Ativar Authentication (E-mail/Senha)** em
+   `https://console.firebase.google.com/project/<project-id>/authentication/providers`.
+3. **Criar banco Cloud Firestore** (modo produção) em
+   `https://console.firebase.google.com/project/<project-id>/firestore`.
+4. **Registrar um App Web (`</>`)** em
+   `https://console.firebase.google.com/project/<project-id>/settings/general`
+   e colar a **Web API Key** (`AIza...`).
+5. **Criar conta ou entrar** (`[c]` no primeiro dispositivo, `[s]` em novos
+   dispositivos para compartilhar o mesmo `uid`) via Firebase Auth REST
+   (`identitytoolkit.googleapis.com`). Se o e-mail já existir no modo criação,
+   o setup faz login automaticamente.
+6. **Publicar [`firebase/firestore.rules`](firebase/firestore.rules)**: se a
+   CLI `firebase` estiver no `PATH`, o wizard oferece publicar as regras
+   automaticamente; caso contrário, imprime as regras exatas e o link do
+   Console (`.../firestore/rules`) para colar e publicar.
+
+### Credencial durável e renovação automática
+
+- O setup grava `project_id`, `api_key`, `uid` e o `refresh_token` durável em
+  `$HEMOMNESIS_DIR/config.toml` com permissão estrita **`0600`** (leitura e
+  escrita apenas para o dono).
+- **Sua senha NUNCA é salva** e tokens/senhas nunca são logados.
+- `hemomnesis sync` (e `memory_sync` no MCP) troca o `refresh_token` por um ID
+  token novo via `securetoken.googleapis.com` automaticamente quando expirado
+  ou em HTTP `401` (e persiste qualquer `refresh_token` rotacionado de volta em
+  `config.toml` com `0600`). Você nunca mais precisa colar token de 1 hora.
+
+### Verificar status da conexão
+
+```sh
+hemomnesis sync status
+```
+
+O `sync status` mostra `project_id`, `uid`, origem da configuração e modo de
+autenticação (nunca imprime segredos), testa autenticação + leitura no
+Firestore e aponta a causa provável em caso de erro:
+
+- **HTTP `403`** → regras do Firestore (`firebase/firestore.rules`) ainda não publicadas (ou UID divergente)
+- **HTTP `404`** → banco Cloud Firestore `(default)` ainda não criado (ou `project_id` incorreto)
+- **Erros de auth (`CONFIGURATION_NOT_FOUND` / `OPERATION_NOT_ALLOWED` / `API_KEY_INVALID` / `INVALID_REFRESH_TOKEN`)** → provedor E-mail/Senha desativado, API key inválida ou refresh token revogado
+
 ## Configuração
+
+O sync Firebase lê `$HEMOMNESIS_DIR/config.toml` (criado com permissão `0600`
+por `hemomnesis sync setup`). Variáveis de ambiente têm precedência sobre o
+arquivo (**`env > config.toml`**):
 
 | Variável | Significado |
 |---|---|
-| `HEMOMNESIS_DIR` | Diretório de dados (padrão `~/.hemomnesis`) |
-| `HEMOMNESIS_FIREBASE_PROJECT` | Projeto Firestore (só sync) |
-| `HEMOMNESIS_FIREBASE_UID` | ID do usuário Firebase (só sync) |
-| `HEMOMNESIS_FIREBASE_TOKEN` | Token de ID Firebase (só sync) |
-| `HEMOMNESIS_FIREBASE_API_KEY` | Chave de API Firebase (só sync) |
+| `HEMOMNESIS_DIR` | Diretório de dados (padrão `~/.hemomnesis`; guarda `memory.db`, `vault.db`, `config.toml`) |
+| `HEMOMNESIS_FIREBASE_PROJECT` | Override do projeto Firestore (só sync) |
+| `HEMOMNESIS_FIREBASE_UID` | Override do ID do usuário Firebase (só sync) |
+| `HEMOMNESIS_FIREBASE_API_KEY` | Override da Web API Key Firebase (só sync) |
+| `HEMOMNESIS_FIREBASE_REFRESH_TOKEN` | Override do refresh token durável (renova ID tokens automaticamente) |
+| `HEMOMNESIS_FIREBASE_TOKEN` | Override de ID token estático (opcional; tem precedência sobre refresh) |
 | `HEMOMNESIS_FIREBASE_BASE_URL` | Endpoint Firestore alternativo (ex.: proxy TLS auditado) |
+| `HEMOMNESIS_FIREBASE_AUTH_BASE_URL` | Endpoint Identity Toolkit alternativo (padrão `https://identitytoolkit.googleapis.com`) |
+| `HEMOMNESIS_FIREBASE_TOKEN_BASE_URL` | Endpoint Secure Token alternativo (padrão `https://securetoken.googleapis.com`) |
 
 Regras do Firestore isolando cada usuário em `users/{uid}/…` estão em
 [`firebase/firestore.rules`](firebase/firestore.rules).
