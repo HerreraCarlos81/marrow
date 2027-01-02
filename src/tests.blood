@@ -1295,3 +1295,378 @@ assert unsynced[0].updated_at == 900
 }
 }
 }
+
+@derive(sql.Row)
+priv struct TestCountRow { pub c: i64 }
+
+@derive(sql.Row)
+priv struct TestValRow { pub value: str }
+
+test "bm25 search: rare term outranks common term (IDF)" {
+provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+let db_path = "/bm25_idf.db"
+provide {
+hemomnesis.store.MemoryStore.Sqlite(db_path.clone()),
+hemomnesis.store.VaultStore.Sqlite("/bm25_idf_v.db"),
+} {
+hemomnesis.store.MemoryStore.init()?
+hemomnesis.store.VaultStore.init()?
+
+// Give the rare-term memory an OLDER timestamp so it cannot win by recency.
+let _ = hemomnesis.store.save("rareterm epsilon", "default", "", true, "m_rare", 50)?
+let _ = hemomnesis.store.save("commonterm alpha", "default", "", true, "m_c1", 100)?
+let _ = hemomnesis.store.save("commonterm beta", "default", "", true, "m_c2", 101)?
+let _ = hemomnesis.store.save("commonterm gamma", "default", "", true, "m_c3", 102)?
+let _ = hemomnesis.store.save("commonterm delta", "default", "", true, "m_c4", 103)?
+
+let hits = hemomnesis.store.search("commonterm rareterm", .None, 10)?
+assert hits.len() == 5
+assert hits[0].id == "m_rare"
+assert hits[0].score > hits[1].score
+// Common-term docs share identical length & df, so they tie and break by recency.
+assert hits[1].id == "m_c4"
+assert hits[2].id == "m_c3"
+assert hits[3].id == "m_c2"
+assert hits[4].id == "m_c1"
+
+// Verify corpus stats & term_stats df values directly in SQLite.
+let vocab = hemomnesis.store.MemoryStore.load_vocab()?
+let rare_code = vocab.word_to_code.get_cloned("rareterm") ?? ""
+let common_code = vocab.word_to_code.get_cloned("commonterm") ?? ""
+provide { sql.sqlite.Open(db_path, busy_ms: hemomnesis.store.SQLITE_BUSY_TIMEOUT_MS) } {
+assert sql"SELECT df AS c FROM term_stats WHERE code = $rare_code".query_as<TestCountRow>()?[0].c == 1
+assert sql"SELECT df AS c FROM term_stats WHERE code = $common_code".query_as<TestCountRow>()?[0].c == 4
+assert sql"SELECT value FROM meta WHERE key = 'index_doc_count'".query_as<TestValRow>()?[0].value == "5"
+}
+}
+}
+}
+
+test "bm25 search: higher tf ranks higher with saturation" {
+provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+let db_path = "/bm25_tf.db"
+provide {
+hemomnesis.store.MemoryStore.Sqlite(db_path.clone()),
+hemomnesis.store.VaultStore.Sqlite("/bm25_tf_v.db"),
+} {
+hemomnesis.store.MemoryStore.init()?
+hemomnesis.store.VaultStore.init()?
+
+// Same doc length (4 tokens), reverse timestamps so higher TF must beat recency.
+let _ = hemomnesis.store.save("rust alpha beta gamma", "default", "", true, "m_tf1", 300)?
+let _ = hemomnesis.store.save("rust rust alpha beta", "default", "", true, "m_tf2", 200)?
+let _ = hemomnesis.store.save("rust rust rust alpha", "default", "", true, "m_tf3", 100)?
+
+let hits = hemomnesis.store.search("rust", .None, 10)?
+assert hits.len() == 3
+assert hits[0].id == "m_tf3"
+assert hits[1].id == "m_tf2"
+assert hits[2].id == "m_tf1"
+assert hits[0].score > hits[1].score
+assert hits[1].score > hits[2].score
+// Saturation: marginal gain from tf 2->3 is strictly smaller than tf 1->2, and tf=2 < 2 * tf=1.
+let gain_1_to_2 = hits[1].score - hits[2].score
+let gain_2_to_3 = hits[0].score - hits[1].score
+assert gain_2_to_3 < gain_1_to_2
+assert hits[1].score < 2.0 * hits[2].score
+
+// Verify postings store exact tf per memory.
+let vocab = hemomnesis.store.MemoryStore.load_vocab()?
+let rust_code = vocab.word_to_code.get_cloned("rust") ?? ""
+provide { sql.sqlite.Open(db_path, busy_ms: hemomnesis.store.SQLITE_BUSY_TIMEOUT_MS) } {
+assert sql"SELECT tf AS c FROM postings WHERE code = $rust_code AND memory_id = 'm_tf1'".query_as<TestCountRow>()?[0].c == 1
+assert sql"SELECT tf AS c FROM postings WHERE code = $rust_code AND memory_id = 'm_tf2'".query_as<TestCountRow>()?[0].c == 2
+assert sql"SELECT tf AS c FROM postings WHERE code = $rust_code AND memory_id = 'm_tf3'".query_as<TestCountRow>()?[0].c == 3
+}
+}
+}
+}
+
+test "bm25 search: shorter doc outranks longer doc with same tf (length norm)" {
+provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+let db_path = "/bm25_len.db"
+provide {
+hemomnesis.store.MemoryStore.Sqlite(db_path.clone()),
+hemomnesis.store.VaultStore.Sqlite("/bm25_len_v.db"),
+} {
+hemomnesis.store.MemoryStore.init()?
+hemomnesis.store.VaultStore.init()?
+
+// Give longer doc a newer timestamp so shorter doc must win via BM25 length norm.
+let _ = hemomnesis.store.save("blood fast", "default", "", true, "m_short", 100)?
+let _ = hemomnesis.store.save("blood alpha beta gamma delta epsilon zeta eta", "default", "", true, "m_long", 200)?
+
+let hits = hemomnesis.store.search("blood", .None, 10)?
+assert hits.len() == 2
+assert hits[0].id == "m_short"
+assert hits[1].id == "m_long"
+assert hits[0].score > hits[1].score
+
+provide { sql.sqlite.Open(db_path, busy_ms: hemomnesis.store.SQLITE_BUSY_TIMEOUT_MS) } {
+assert sql"SELECT doc_len AS c FROM doc_stats WHERE memory_id = 'm_short'".query_as<TestCountRow>()?[0].c == 2
+assert sql"SELECT doc_len AS c FROM doc_stats WHERE memory_id = 'm_long'".query_as<TestCountRow>()?[0].c == 8
+}
+}
+}
+}
+
+test "bm25 search: exact > morph > fuzzy ordering and negation/stopwords preserved" {
+provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+provide {
+hemomnesis.store.MemoryStore.Sqlite("/bm25_weights.db"),
+hemomnesis.store.VaultStore.Sqlite("/bm25_weights_v.db"),
+} {
+hemomnesis.store.MemoryStore.init()?
+hemomnesis.store.VaultStore.init()?
+
+// All 5 docs have identical doc_len=3, tf=1, df=1; timestamps favor weaker matches
+// so exact (1.0) > morph (0.7) > prefix (0.5) > Lev1 (0.4) > Lev2 (0.3) must prevail.
+let _ = hemomnesis.store.save("notebook alpha beta", "weights", "", true, "m_exact", 100)?
+let _ = hemomnesis.store.save("notebooks gamma delta", "weights", "", true, "m_morph", 200)?
+let _ = hemomnesis.store.save("odontograma epsilon zeta", "weights", "", true, "m_prefix", 300)?
+let _ = hemomnesis.store.save("orcamento eta theta", "weights", "", true, "m_lev1", 400)?
+let _ = hemomnesis.store.save("quilombola iota kappa", "weights", "", true, "m_lev2", 500)?
+
+// Single query exercising exact ("notebook"), morph ("notebooks"), prefix ("odonto"),
+// Lev1 ("orcameto"), and Lev2 ("quilobla").
+let hits = hemomnesis.store.search("notebook odonto orcameto quilobla", .Some("weights"), 10)?
+assert hits.len() == 5
+assert hits[0].id == "m_exact"
+assert hits[1].id == "m_morph"
+assert hits[2].id == "m_prefix"
+assert hits[3].id == "m_lev1"
+assert hits[4].id == "m_lev2"
+assert hits[0].score > hits[1].score
+assert hits[1].score > hits[2].score
+assert hits[2].score > hits[3].score
+assert hits[3].score > hits[4].score
+
+// Negation & polarity handling unchanged, stopwords still dropped.
+let _ = hemomnesis.store.save("deploy sem cache, flag off", "neg", "", true, "m_neg", 100)?
+let _ = hemomnesis.store.save("deploy com cache, flag on", "neg", "", true, "m_pos", 200)?
+
+let neg_hits = hemomnesis.store.search("the sem cache off", .Some("neg"), 10)?
+assert neg_hits.len() == 2
+assert neg_hits[0].id == "m_neg"
+assert neg_hits[0].score > neg_hits[1].score
+
+let pos_hits = hemomnesis.store.search("com cache on", .Some("neg"), 10)?
+assert pos_hits.len() == 2
+assert pos_hits[0].id == "m_pos"
+assert pos_hits[0].score > pos_hits[1].score
+
+// Stopwords-only query returns empty.
+assert hemomnesis.store.search("the and for para de", .None, 10)?.len() == 0
+}
+}
+}
+
+test "bm25 index: delete removes memory from postings, stats, and search results" {
+provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+let db_path = "/bm25_del.db"
+provide {
+hemomnesis.store.MemoryStore.Sqlite(db_path.clone()),
+hemomnesis.store.VaultStore.Sqlite("/bm25_del_v.db"),
+} {
+hemomnesis.store.MemoryStore.init()?
+hemomnesis.store.VaultStore.init()?
+
+let _ = hemomnesis.store.save("sharedterm uniquekeep", "default", "", true, "m_keep", 100)?
+let _ = hemomnesis.store.save("sharedterm uniquegone", "default", "", true, "m_gone", 200)?
+
+assert hemomnesis.store.search("uniquegone", .None, 10)?.len() == 1
+assert hemomnesis.store.search("sharedterm", .None, 10)?.len() == 2
+
+// Soft-delete (tombstone) m_gone.
+assert hemomnesis.store.MemoryStore.delete_memory_at("m_gone", 300)?
+
+// Deleted memory must never appear in search results.
+assert hemomnesis.store.search("uniquegone", .None, 10)?.len() == 0
+let remaining = hemomnesis.store.search("sharedterm", .None, 10)?
+assert remaining.len() == 1
+assert remaining[0].id == "m_keep"
+
+// Verify postings, doc_stats, term_stats, and corpus stats were cleaned up atomically.
+let vocab = hemomnesis.store.MemoryStore.load_vocab()?
+let shared_code = vocab.word_to_code.get_cloned("sharedterm") ?? ""
+let gone_code = vocab.word_to_code.get_cloned("uniquegone") ?? ""
+provide { sql.sqlite.Open(db_path.clone(), busy_ms: hemomnesis.store.SQLITE_BUSY_TIMEOUT_MS) } {
+assert sql"SELECT COUNT(*) AS c FROM postings WHERE memory_id = 'm_gone'".query_as<TestCountRow>()?[0].c == 0
+assert sql"SELECT COUNT(*) AS c FROM doc_stats WHERE memory_id = 'm_gone'".query_as<TestCountRow>()?[0].c == 0
+assert sql"SELECT df AS c FROM term_stats WHERE code = $shared_code".query_as<TestCountRow>()?[0].c == 1
+assert sql"SELECT COUNT(*) AS c FROM term_stats WHERE code = $gone_code".query_as<TestCountRow>()?[0].c == 0
+assert sql"SELECT value FROM meta WHERE key = 'index_doc_count'".query_as<TestValRow>()?[0].value == "1"
+assert sql"SELECT value FROM meta WHERE key = 'index_total_tokens'".query_as<TestValRow>()?[0].value == "2"
+}
+
+// Strictly newer save revives the ID and re-populates postings.
+let _ = hemomnesis.store.save("revivedterm fresh", "default", "", true, "m_gone", 400)?
+let revived_hits = hemomnesis.store.search("revivedterm", .None, 10)?
+assert revived_hits.len() == 1
+assert revived_hits[0].id == "m_gone"
+assert hemomnesis.store.search("uniquegone", .None, 10)?.len() == 0
+}
+}
+}
+
+test "bm25 index: legacy DB without index tables rebuilds automatically and searches" {
+provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+let db_path = "/bm25_legacy.db"
+// Legacy DB with content + deleted (including a tombstone) but NO postings/doc_stats/term_stats tables.
+provide { sql.sqlite.Open(db_path.clone(), busy_ms: hemomnesis.store.SQLITE_BUSY_TIMEOUT_MS) } {
+sql.exec_script(r#"
+CREATE TABLE vocab (code TEXT PRIMARY KEY, word TEXT UNIQUE NOT NULL, seq INTEGER UNIQUE NOT NULL, is_canonical INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE memories (id TEXT PRIMARY KEY, namespace TEXT NOT NULL, tags TEXT NOT NULL, encoded TEXT NOT NULL, content TEXT, raw_bytes INTEGER NOT NULL, encoded_bytes INTEGER NOT NULL, vocab_epoch INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL, synced INTEGER NOT NULL DEFAULT 0, deleted INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+INSERT INTO meta(key, value) VALUES('vocab_epoch', '0');
+INSERT INTO vocab(code, word, seq, is_canonical) VALUES('0', 'blood', 0, 0);
+INSERT INTO vocab(code, word, seq, is_canonical) VALUES('1', 'fast', 1, 0);
+INSERT INTO vocab(code, word, seq, is_canonical) VALUES('2', 'extra', 2, 0);
+INSERT INTO vocab(code, word, seq, is_canonical) VALUES('3', 'ghost', 3, 0);
+INSERT INTO memories(id, namespace, tags, encoded, content, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced, deleted) VALUES('m_leg_short', 'default', '', '0 1', NULL, 10, 3, 0, 100, 0, 0);
+INSERT INTO memories(id, namespace, tags, encoded, content, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced, deleted) VALUES('m_leg_long', 'default', '', '0 2 2 2 2 2', 'blood extra extra extra extra extra', 35, 11, 0, 200, 0, 0);
+INSERT INTO memories(id, namespace, tags, encoded, content, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced, deleted) VALUES('m_leg_tomb', 'default', '', '3', '', 0, 0, 0, 300, 0, 1);
+"#)?
+}
+
+provide {
+hemomnesis.store.MemoryStore.Sqlite(db_path.clone()),
+hemomnesis.store.VaultStore.Sqlite("/bm25_legacy_v.db"),
+} {
+// init() builds index automatically and idempotently, skipping tombstoned rows.
+hemomnesis.store.MemoryStore.init()?
+hemomnesis.store.MemoryStore.init()?
+
+let hits = hemomnesis.store.search("blood", .None, 10)?
+assert hits.len() == 2
+// Shorter legacy doc (dl=2) outranks longer doc (dl=6) despite older timestamp.
+assert hits[0].id == "m_leg_short"
+assert hits[0].text == "blood fast"
+assert hits[1].id == "m_leg_long"
+assert hits[0].score > hits[1].score
+
+// Tombstoned row from legacy DB must not be indexed or returned.
+assert hemomnesis.store.search("ghost", .None, 10)?.len() == 0
+}
+
+provide { sql.sqlite.Open(db_path, busy_ms: hemomnesis.store.SQLITE_BUSY_TIMEOUT_MS) } {
+assert sql"SELECT COUNT(*) AS c FROM doc_stats".query_as<TestCountRow>()?[0].c == 2
+assert sql"SELECT COUNT(*) AS c FROM postings WHERE memory_id = 'm_leg_tomb'".query_as<TestCountRow>()?[0].c == 0
+assert sql"SELECT value FROM meta WHERE key = 'index_doc_count'".query_as<TestValRow>()?[0].value == "2"
+}
+}
+}
+
+test "bm25 index: delta-applied remote memory is indexed, updated, and tombstoned" {
+provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+let db_path = "/bm25_delta.db"
+provide {
+hemomnesis.store.MemoryStore.Sqlite(db_path.clone()),
+hemomnesis.store.VaultStore.Sqlite("/bm25_delta_v.db"),
+} {
+hemomnesis.store.MemoryStore.init()?
+hemomnesis.store.VaultStore.init()?
+
+// Apply two live remote deltas of different lengths.
+let d1 = hemomnesis.types.MemoryDelta {
+id: "m_r1",
+r#namespace: "sync",
+tags: "a",
+content: "alpha rareterm",
+updated_at: 100,
+deleted: false,
+}
+let d2 = hemomnesis.types.MemoryDelta {
+id: "m_r2",
+r#namespace: "sync",
+tags: "b",
+content: "alpha beta gamma delta epsilon",
+updated_at: 200,
+deleted: false,
+}
+assert hemomnesis.store.MemoryStore.apply_remote_delta(d1)? == hemomnesis.types.DeltaDecision.CreateLive
+assert hemomnesis.store.MemoryStore.apply_remote_delta(d2)? == hemomnesis.types.DeltaDecision.CreateLive
+
+let rare_hits = hemomnesis.store.search("rareterm", .Some("sync"), 10)?
+assert rare_hits.len() == 1
+assert rare_hits[0].id == "m_r1"
+
+let alpha_hits = hemomnesis.store.search("alpha", .Some("sync"), 10)?
+assert alpha_hits.len() == 2
+assert alpha_hits[0].id == "m_r1"
+assert alpha_hits[0].score > alpha_hits[1].score
+
+// UpsertLive replaces old postings with new postings atomically.
+let d1_upd = hemomnesis.types.MemoryDelta {
+id: "m_r1",
+r#namespace: "sync",
+tags: "a2",
+content: "omega freshdelta",
+updated_at: 300,
+deleted: false,
+}
+assert hemomnesis.store.MemoryStore.apply_remote_delta(d1_upd)? == hemomnesis.types.DeltaDecision.UpsertLive
+assert hemomnesis.store.search("rareterm", .Some("sync"), 10)?.len() == 0
+let fresh_hits = hemomnesis.store.search("freshdelta", .Some("sync"), 10)?
+assert fresh_hits.len() == 1
+assert fresh_hits[0].id == "m_r1"
+assert fresh_hits[0].text == "omega freshdelta"
+
+// ApplyTombstone removes m_r2 from postings and results.
+let d2_tomb = hemomnesis.types.MemoryDelta {
+id: "m_r2",
+r#namespace: "sync",
+tags: "",
+content: "",
+updated_at: 400,
+deleted: true,
+}
+assert hemomnesis.store.MemoryStore.apply_remote_delta(d2_tomb)? == hemomnesis.types.DeltaDecision.ApplyTombstone
+assert hemomnesis.store.search("alpha", .Some("sync"), 10)?.len() == 0
+
+provide { sql.sqlite.Open(db_path, busy_ms: hemomnesis.store.SQLITE_BUSY_TIMEOUT_MS) } {
+assert sql"SELECT COUNT(*) AS c FROM postings WHERE memory_id = 'm_r2'".query_as<TestCountRow>()?[0].c == 0
+assert sql"SELECT COUNT(*) AS c FROM doc_stats WHERE memory_id = 'm_r2'".query_as<TestCountRow>()?[0].c == 0
+assert sql"SELECT value FROM meta WHERE key = 'index_doc_count'".query_as<TestValRow>()?[0].value == "1"
+}
+}
+}
+}
+
+test "bm25 search: vault placeholder lookup and namespace isolation via postings" {
+provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+provide {
+hemomnesis.store.MemoryStore.Sqlite("/bm25_vault_ns.db"),
+hemomnesis.store.VaultStore.Sqlite("/bm25_vault_ns_v.db"),
+} {
+hemomnesis.store.MemoryStore.init()?
+hemomnesis.store.VaultStore.init()?
+
+let s1 = hemomnesis.store.save("Secret key sk-proj-VaultSearchTest123 for deploy", "ns_a", "", true, "m_va", 100)?
+let _ = hemomnesis.store.save("Other deploy note without secret", "ns_b", "", true, "m_vb", 200)?
+
+// Extract the {{v:...}} token from encoded payload and search by it directly.
+let placeholder = ""
+for tok in s1.encoded.split_whitespace() {
+if tok.starts_with("{{v:") {
+placeholder = tok.clone()
+break
+}
+}
+assert placeholder.len() > 0
+
+let v_hits = hemomnesis.store.search(placeholder, .None, 10)?
+assert v_hits.len() == 1
+assert v_hits[0].id == "m_va"
+
+// Namespace filter isolates candidates cleanly.
+let ns_a_hits = hemomnesis.store.search("deploy", .Some("ns_a"), 10)?
+assert ns_a_hits.len() == 1
+assert ns_a_hits[0].id == "m_va"
+
+let ns_b_hits = hemomnesis.store.search("deploy", .Some("ns_b"), 10)?
+assert ns_b_hits.len() == 1
+assert ns_b_hits[0].id == "m_vb"
+}
+}
+}
