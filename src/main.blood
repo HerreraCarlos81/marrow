@@ -27,6 +27,8 @@ query: str,
 ns: Option<str> = .None,
 @cli.Command(short: "l", help: "Maximum results (default: 10)")
 limit: i64 = 10,
+@cli.Command(help: "MMR relevance-vs-diversity trade-off in [0.0, 1.0] (default: 0.7; 1.0 = pure BM25)")
+lambda: f64 = 0.7,
 },
 
 /// List recent memories.
@@ -104,8 +106,8 @@ std.sys.Stdio.write_out("  raw    : ${saved.raw_bytes} bytes\n")?
 std.sys.Stdio.write_out("  encoded: ${saved.encoded_bytes} bytes -> ${saved.encoded}\n")?
 std.sys.Stdio.write_out("  decoded: ${saved.text}\n")?
 }
-Command.Search { query, ns, limit } => {
-let hits = hemomnesis.store.search(query, ns, limit)?
+Command.Search { query, ns, limit, lambda } => {
+let hits = hemomnesis.store.search_with_mmr(query, ns, limit, lambda)?
 if hits.len() == 0 {
 std.sys.Stdio.write_out("No matching memories.\n")?
 } else {

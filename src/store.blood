@@ -31,8 +31,12 @@ fn delete_memory(id: str) -> bool fails { hemomnesis.types.HemomnesisError }
 /// Soft-deletes a live memory by recording a tombstone at an explicit timestamp (ms).
 fn delete_memory_at(id: str, now_ts: i64) -> bool fails { hemomnesis.types.HemomnesisError }
 /// Searches live memories using the inverted postings index and BM25 ranking
-/// multiplied by match weights (exact 1.0, morph 0.7, fuzzy 0.5/0.4/0.3).
+/// multiplied by match weights (exact 1.0, morph 0.7, fuzzy 0.5/0.4/0.3),
+/// diversified with Maximal Marginal Relevance (MMR) at the default lambda (0.7).
 fn search_memories(query: str, ns: Option<str>, limit: i64) -> Vec<hemomnesis.types.DecodedMemory> fails { hemomnesis.types.HemomnesisError }
+/// Searches live memories using BM25 + match weights and MMR diversification
+/// with an explicit `lambda` in `[0.0, 1.0]` (`1.0` = pure BM25 order).
+fn search_memories_with_mmr(query: str, ns: Option<str>, limit: i64, lambda: f64) -> Vec<hemomnesis.types.DecodedMemory> fails { hemomnesis.types.HemomnesisError }
 fn get_stats(vault_count: i64) -> hemomnesis.types.MemoryStats fails { hemomnesis.types.HemomnesisError }
 }
 
@@ -154,6 +158,8 @@ priv struct VocabPairRow { pub code: str, pub word: str }
 
 const INDEX_VERSION: str = "1"
 const SQL_IN_CHUNK_SIZE: u64 = 500u64
+const MMR_POOL_MULTIPLIER: i64 = 5
+const MMR_POOL_MIN: i64 = 100
 
 priv fn table_exists(name: str) -> bool needs { sql.Db } fails { sql.Error } {
 let rows = sql"SELECT name FROM sqlite_master WHERE type = 'table' AND name = $name LIMIT 1"
@@ -491,6 +497,31 @@ i = end
 out
 }
 
+priv fn select_encoded_by_ids(
+ids: Vec<str>,
+has_d: bool,
+) -> Map<str, str> needs { sql.Db } fails { sql.Error } {
+let out: Map<str, str> = Map.new()
+let i: u64 = 0u64
+while i < ids.len() {
+let end = if i + SQL_IN_CHUNK_SIZE < ids.len() { i + SQL_IN_CHUNK_SIZE } else { ids.len() }
+let chunk = ids.slice(i, end)
+let in_ids = sql.list(chunk.view_of())
+let rows = if has_d {
+sql"SELECT id, encoded FROM memories WHERE id IN $in_ids AND deleted = 0"
+.query_as<IdEncodedRow>()?
+} else {
+sql"SELECT id, encoded FROM memories WHERE id IN $in_ids"
+.query_as<IdEncodedRow>()?
+}
+for r in rows {
+out.insert(r.id.clone(), r.encoded.clone())
+}
+i = end
+}
+out
+}
+
 priv fn select_memories_by_ids(
 ids: Vec<str>,
 has_c: bool,
@@ -558,6 +589,7 @@ priv fn search_in_db(
 query: str,
 ns: Option<str>,
 limit: i64,
+lambda: f64,
 ) -> Vec<hemomnesis.types.DecodedMemory> needs { sql.Db } fails { sql.Error } {
 if limit <= 0 {
 return []
@@ -643,16 +675,26 @@ term_dfs,
 scores.push(s)
 }
 
-// Select top `limit` winners ordered by (score DESC, updated_at DESC, row_id DESC).
+// Select top BM25 pool ordered by (score DESC, updated_at DESC, row_id DESC).
+// When MMR is active (lambda < 1.0 and limit > 1), inspect a larger BM25 pool
+// so diverse relevant alternatives can enter top-k ahead of near-duplicates.
+let lam = hemomnesis.codec.clamp_mmr_lambda(lambda)
+let pool_limit: i64 = if lam >= 1.0 || limit <= 1 {
+limit
+} else {
+let scaled = limit * MMR_POOL_MULTIPLIER
+if scaled > MMR_POOL_MIN { scaled } else { MMR_POOL_MIN }
+}
+
 let used: Vec<bool> = []
 let u: u64 = 0u64
 while u < cand_docs.len() {
 used.push(false)
 u = u + 1u64
 }
-let winner_ids: Vec<str> = []
-let winner_scores: Vec<f64> = []
-while winner_ids.len().to_i64() < limit && winner_ids.len() < cand_docs.len() {
+let pool_ids: Vec<str> = []
+let pool_scores: Vec<f64> = []
+while pool_ids.len().to_i64() < pool_limit && pool_ids.len() < cand_docs.len() {
 let found = false
 let best_idx: u64 = 0u64
 let idx: u64 = 0u64
@@ -676,8 +718,38 @@ if !found {
 break
 }
 used[best_idx] = true
-winner_ids.push(cand_docs[best_idx].memory_id.clone())
-winner_scores.push(scores[best_idx])
+pool_ids.push(cand_docs[best_idx].memory_id.clone())
+pool_scores.push(scores[best_idx])
+}
+
+if pool_ids.len() == 0 {
+return []
+}
+
+// Apply MMR diversification over the BM25 pool (or keep pure BM25 order when lambda == 1.0).
+let winner_ids: Vec<str> = []
+let winner_scores: Vec<f64> = []
+if lam >= 1.0 || pool_ids.len() <= 1u64 || limit <= 1 {
+let take_u64 = limit.to_u64()
+let count = if take_u64 < pool_ids.len() { take_u64 } else { pool_ids.len() }
+let i: u64 = 0u64
+while i < count {
+winner_ids.push(pool_ids[i].clone())
+winner_scores.push(pool_scores[i])
+i = i + 1u64
+}
+} else {
+let encoded_map = select_encoded_by_ids(pool_ids.clone(), has_d)?
+let code_sets: Vec<Map<str, bool>> = []
+for pid in pool_ids {
+let enc = encoded_map.get_cloned(pid.clone()) ?? ""
+code_sets.push(hemomnesis.codec.encoded_code_set(enc))
+}
+let picked = hemomnesis.codec.mmr_select_indices(pool_scores.clone(), code_sets, limit, lam)
+for pi in picked {
+winner_ids.push(pool_ids[pi].clone())
+winner_scores.push(pool_scores[pi])
+}
 }
 
 if winner_ids.len() == 0 {
@@ -1217,7 +1289,13 @@ delete_in_db(id, now_ts)?
 
 fn search_memories(query: str, ns: Option<str>, limit: i64) -> Vec<hemomnesis.types.DecodedMemory> fails { hemomnesis.types.HemomnesisError } {
 try { provide { sql.sqlite.Open(path.clone(), sqlite_open_options()) } {
-search_in_db(query, ns, limit)?
+search_in_db(query, ns, limit, hemomnesis.codec.MMR_DEFAULT_LAMBDA)?
+} } catch { e => fail map_sql_err(e) }
+}
+
+fn search_memories_with_mmr(query: str, ns: Option<str>, limit: i64, lambda: f64) -> Vec<hemomnesis.types.DecodedMemory> fails { hemomnesis.types.HemomnesisError } {
+try { provide { sql.sqlite.Open(path.clone(), sqlite_open_options()) } {
+search_in_db(query, ns, limit, lambda)?
 } } catch { e => fail map_sql_err(e) }
 }
 
@@ -1360,10 +1438,11 @@ now_ts,
 /// Searches live memories using the inverted postings index and BM25 ranking
 /// (k1=1.2, b=0.75, non-negative IDF) multiplied by per-term match weights:
 /// exact keywords weigh 1.0, morphological variants 0.7, and unknown fuzzy
-/// expansions 0.5/0.4/0.3 (codec.query_terms / codec.bm25_score).
-/// Only candidate memories matching postings are fetched and scored. Results are
-/// ranked by score descending, ties broken by recency (updated_at desc, then
-/// insertion order); score 0 is excluded and `limit` cuts only after ranking.
+/// expansions 0.5/0.4/0.3 (codec.query_terms / codec.bm25_score), followed by
+/// Maximal Marginal Relevance (MMR) diversification over encoded-code Jaccard
+/// similarity using `codec.MMR_DEFAULT_LAMBDA` (0.7).
+/// Only candidate memories matching postings are fetched and scored. Score 0 is
+/// excluded and `limit` cuts only after ranking/MMR selection.
 /// A query whose terms are all stopwords or have no exact/fuzzy candidate returns empty.
 pub fn search(
 query: str,
@@ -1371,4 +1450,16 @@ ns: Option<str>,
 limit: i64,
 ) -> Vec<hemomnesis.types.DecodedMemory> needs { MemoryStore } fails { hemomnesis.types.HemomnesisError } {
 MemoryStore.search_memories(query, ns, limit)?
+}
+
+/// Searches live memories with an explicit MMR `lambda` in `[0.0, 1.0]`.
+/// `lambda = 1.0` reproduces pure BM25 order (`score DESC, updated_at DESC, row_id DESC`);
+/// lower values trade relevance for diversity against already-selected results.
+pub fn search_with_mmr(
+query: str,
+ns: Option<str>,
+limit: i64,
+lambda: f64,
+) -> Vec<hemomnesis.types.DecodedMemory> needs { MemoryStore } fails { hemomnesis.types.HemomnesisError } {
+MemoryStore.search_memories_with_mmr(query, ns, limit, lambda)?
 }

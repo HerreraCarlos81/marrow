@@ -151,8 +151,9 @@ projetos dentro do mesmo banco.
 
 ```sh
 hemomnesis save "Carlos prefere etanol: mediu 11,8 km/l contra 12,5 gasolina" --ns global
-hemomnesis search "etanol consumo"               # ranqueado, sem acento, com fuzzy
+hemomnesis search "etanol consumo"               # ranqueado (BM25 + MMR), sem acento, com fuzzy
 hemomnesis search "notebook orcameto"            # erro de digitação? o fuzzy acha
+hemomnesis search "deploy" --lambda 1.0          # desliga MMR para ordem BM25 pura
 hemomnesis list --ns global --limit 20
 hemomnesis delete m_xxxxxxxx
 hemomnesis vault-reveal '{{v:a_xxxxxxxx}}'       # só quando precisar do segredo
@@ -167,12 +168,28 @@ pontas removida, **acentos dobrados** (`memória` → `memoria`, `ç` → `c`) e
 stopwords EN/PT removidas (negações ficam); (3) codificação Base62 pelo
 dicionário palavra→código, alocando o próximo código para palavra nova.
 
-**Buscar** converte a query do mesmo jeito e pontua cada memória pelos termos
-distintos que ela contém: match exato vale **1,0**; termo desconhecido
-expande fuzzy sobre o vocabulário — prefixo direto **0,5**, distância de
-edição 1 vale **0,4**, distância 2 vale **0,3**. Ordena por score e depois
-recência, sem teto de candidatos. Acento nunca importa; sinônimo não casa —
-busque com as palavras da própria memória.
+**Buscar** converte a query do mesmo jeito e ranqueia as memórias via índice
+invertido de postings com BM25 (`k1=1.2`, `b=0.75`, IDF não-negativo)
+multiplicado por pesos de match: match exato vale **1,0**; variante morfológica
+conhecida (singular/plural) vale **0,7**; termo desconhecido expande fuzzy
+sobre o vocabulário — prefixo direto **0,5**, distância de edição 1 vale
+**0,4**, distância 2 vale **0,3**. Em seguida, **MMR (Maximal Marginal
+Relevance)** seleciona os top-`k` resultados iterativamente usando
+`lambda * bm25_norm - (1 - lambda) * max_jaccard`, onde a similaridade é a
+**sobreposição de Jaccard sobre os conjuntos de códigos Base62** (evitando que
+quase-duplicatas dominem o topo quando existem alternativas diversas
+relevantes). O `lambda` padrão é **0,7** (configurável via argumento `lambda`
+em `memory_search` no MCP ou flag `--lambda` na CLI); `lambda = 1.0` reproduz a
+ordem BM25 pura. Acento nunca importa; sinônimo não casa — busque com as
+palavras da própria memória.
+
+**Limite de saída no MCP:** `memory_search` e `memory_list` retornam um objeto
+JSON `{"results": [...], "returned": N, "total": M, "truncated": bool}`
+limitado por `max_chars` (caracteres UTF-8 do JSON serializado como proxy de
+tokens, ~4 chars/token; padrão **8000** caracteres ≈ **2000** tokens).
+Resultados inteiros além do limite são descartados — o texto nunca é cortado no
+meio e o JSON é sempre válido. O primeiro resultado é sempre incluído mesmo que
+sozinho ultrapasse `max_chars`, sinalizando `"truncated": true`.
 
 **Armazenamento**: dois arquivos SQLite comuns (driver puro em Blood),
 `memory.db` e `vault.db`. Faça backup como qualquer arquivo.

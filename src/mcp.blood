@@ -18,6 +18,12 @@ const PROTOCOL_VERSION: str = "2024-11-05"
 const SERVER_NAME: str = "hemomnesis"
 const SERVER_VERSION: str = "0.1.0"
 
+/// Default output cap for MCP `memory_search` and `memory_list` responses,
+/// measured in UTF-8 characters of the serialized JSON payload (~4 chars/token,
+/// so 8,000 chars ≈ 2,000 tokens). Whole results are dropped beyond the cap;
+/// the first result is always included even if it alone exceeds the cap.
+pub const MCP_DEFAULT_MAX_CHARS: i64 = 8000
+
 @derive(std.Json)
 priv struct RpcRequest {
 pub jsonrpc: str = "2.0",
@@ -110,6 +116,100 @@ match v.get_view(key) {
 }
 }
 
+priv fn arg_f64(v: std.json.Value, key: str) -> Option<f64> {
+match v.get_view(key) {
+.Some(x) => match x.as_f64() {
+.Some(f) => .Some(f)
+.None => match x.as_i64() {
+.Some(i) => .Some(i.to_f64())
+.None => .None
+}
+}
+.None => .None
+}
+}
+
+/// Counts UTF-8 Unicode scalar values (characters) in `s` as a token proxy
+/// (~4 chars/token for mixed EN/PT JSON payloads).
+pub fn utf8_char_len(s: str) -> i64 {
+let count: i64 = 0
+for b in std.bytes.of_str(s) {
+if (b & 0xC0) != 0x80 {
+count = count + 1
+}
+}
+count
+}
+
+/// Wraps `items` into an `McpMemoryPage` respecting `max_chars` (serialized
+/// JSON UTF-8 character budget). Never emits partial JSON or truncates text
+/// mid-string: whole results beyond the cap are dropped. The first result is
+/// always included even if it alone exceeds `max_chars`, signaling
+/// `truncated: true`.
+pub fn cap_mcp_results(
+items: Vec<hemomnesis.types.McpMemory>,
+max_chars: i64,
+) -> hemomnesis.types.McpMemoryPage {
+let total = items.len().to_i64()
+if items.len() == 0u64 {
+return hemomnesis.types.McpMemoryPage {
+results: [],
+returned: 0,
+total: 0,
+truncated: false,
+}
+}
+
+let eff_cap = if max_chars > 0 { max_chars } else { 1 }
+let full = hemomnesis.types.McpMemoryPage {
+results: items.clone(),
+returned: total,
+total,
+truncated: false,
+}
+if utf8_char_len(std.json.encode(full.clone())) <= eff_cap {
+return full
+}
+
+// Truncation required: always keep the first result whole, then greedily
+// append whole subsequent results while the exact encoded JSON fits in eff_cap.
+let kept: Vec<hemomnesis.types.McpMemory> = [items[0u64].clone()]
+let items_chars = utf8_char_len(std.json.encode(items[0u64].clone()))
+let first_env_chars = utf8_char_len(std.json.encode(hemomnesis.types.McpMemoryPage {
+results: [],
+returned: 1,
+total,
+truncated: true,
+}))
+if first_env_chars + items_chars <= eff_cap {
+let i: u64 = 1u64
+while i + 1u64 < items.len() {
+let next_chars = utf8_char_len(std.json.encode(items[i].clone()))
+let next_returned = (i + 1u64).to_i64()
+let env_chars = utf8_char_len(std.json.encode(hemomnesis.types.McpMemoryPage {
+results: [],
+returned: next_returned,
+total,
+truncated: true,
+}))
+if env_chars + items_chars + 1 + next_chars <= eff_cap {
+kept.push(items[i].clone())
+items_chars = items_chars + 1 + next_chars
+} else {
+break
+}
+i = i + 1u64
+}
+}
+
+hemomnesis.types.McpMemoryPage {
+results: kept.clone(),
+returned: kept.len().to_i64(),
+total,
+truncated: true,
+}
+}
+
 priv fn arg_obj(v: std.json.Value, key: str) -> std.json.Value {
 match v.get_view(key) {
 .Some(x) => std.json.Value.parse(x.encode()) ?? v
@@ -153,16 +253,26 @@ tool_text_ok(std.json.encode(hemomnesis.types.McpMemory.from_decoded(saved)))
 let query = arg_str(args.clone(), "query") ?? ""
 let ns = arg_str(args.clone(), "namespace")
 let limit = arg_i64(args.clone(), "limit") ?? 10
-let found = hemomnesis.store.search(query, ns, limit)?
+let lambda = arg_f64(args.clone(), "lambda") ?? hemomnesis.codec.MMR_DEFAULT_LAMBDA
+let max_chars = arg_i64(args.clone(), "max_chars") ?? MCP_DEFAULT_MAX_CHARS
+if max_chars <= 0 {
+return tool_text_error("Invalid argument: max_chars must be a positive integer")
+}
+let found = hemomnesis.store.search_with_mmr(query, ns, limit, lambda)?
 let out: Vec<hemomnesis.types.McpMemory> = []
 for m in found {
 out.push(hemomnesis.types.McpMemory.from_decoded(m))
 }
-tool_text_ok(std.json.encode(out))
+let page = cap_mcp_results(out, max_chars)
+tool_text_ok(std.json.encode(page))
 }
 "memory_list" => {
 let ns = arg_str(args.clone(), "namespace")
 let limit = arg_i64(args.clone(), "limit") ?? 20
+let max_chars = arg_i64(args.clone(), "max_chars") ?? MCP_DEFAULT_MAX_CHARS
+if max_chars <= 0 {
+return tool_text_error("Invalid argument: max_chars must be a positive integer")
+}
 let vocab = hemomnesis.store.MemoryStore.load_vocab()?
 let rows = hemomnesis.store.MemoryStore.list_memories(ns, limit)?
 let out: Vec<hemomnesis.types.McpMemory> = []
@@ -176,7 +286,8 @@ updated_at: m.updated_at,
 score: 0.0,
 })
 }
-tool_text_ok(std.json.encode(out))
+let page = cap_mcp_results(out, max_chars)
+tool_text_ok(std.json.encode(page))
 }
 "memory_delete" => {
 let id = arg_str(args.clone(), "id") ?? ""
@@ -259,7 +370,7 @@ out.into_str_lossy()
 }
 
 priv fn tools_manifest_json() -> str {
-r#"{"tools":[{"name":"memory_save","description":"Compress and store a memory. Sensitive/non-convertible items (emails, API keys, URLs, UUIDs, secrets) are automatically isolated in a separate vault DB. Filler stopwords (EN/PT articles, pronouns, auxiliaries) are stripped by default; negation, polarity, direction and time words (not/não, no, sem/without, com/with, on/off, before/after, to/from...) are always kept. Words are encoded as Base62 codes.","inputSchema":{"type":"object","properties":{"content":{"type":"string"},"namespace":{"type":"string","default":"default"},"tags":{"type":"string","default":""},"strip_stopwords":{"type":"boolean","default":true}},"required":["content"]}},{"name":"memory_search","description":"Search memories by keyword via an inverted postings index, ranked by BM25 (IDF, TF saturation, length normalization) multiplied by match weight (exact 1.0, morph 0.7, unknown fuzzy 0.5/0.4/0.3), most recent first on ties. Accents are ignored (memoria matches memória). Vault references remain redacted as {{v:<id>}}.","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"namespace":{"type":"string"},"limit":{"type":"integer","default":10}},"required":["query"]}},{"name":"memory_list","description":"List recent memories (redacted).","inputSchema":{"type":"object","properties":{"namespace":{"type":"string"},"limit":{"type":"integer","default":20}}}},{"name":"memory_delete","description":"Delete a memory by ID.","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}},{"name":"memory_stats","description":"Return storage, compression ratio, local vocabulary size, and sync state stats.","inputSchema":{"type":"object","properties":{}}},{"name":"vault_reveal","description":"Reveal the original value of a {{v:<id>}} placeholder stored in the separate vault DB. May be restricted by your harness.","inputSchema":{"type":"object","properties":{"ref_id":{"type":"string"}},"required":["ref_id"]}},{"name":"memory_sync","description":"Synchronize memories with Firebase Firestore as paginated deltas (id, namespace, tags, faithful content, updated_at, deleted tombstone). Base62 vocabulary and vault.db stay strictly local and are never synced.","inputSchema":{"type":"object","properties":{}}}]}"#
+r#"{"tools":[{"name":"memory_save","description":"Compress and store a memory. Sensitive/non-convertible items (emails, API keys, URLs, UUIDs, secrets) are automatically isolated in a separate vault DB. Filler stopwords (EN/PT articles, pronouns, auxiliaries) are stripped by default; negation, polarity, direction and time words (not/não, no, sem/without, com/with, on/off, before/after, to/from...) are always kept. Words are encoded as Base62 codes.","inputSchema":{"type":"object","properties":{"content":{"type":"string"},"namespace":{"type":"string","default":"default"},"tags":{"type":"string","default":""},"strip_stopwords":{"type":"boolean","default":true}},"required":["content"]}},{"name":"memory_search","description":"Search memories by keyword via an inverted postings index, ranked by BM25 (IDF, TF saturation, length normalization) multiplied by match weight (exact 1.0, morph 0.7, unknown fuzzy 0.5/0.4/0.3), then diversified with Maximal Marginal Relevance (MMR) using Jaccard similarity over encoded codes (lambda default 0.7; lambda=1.0 reproduces pure BM25 order). Accents are ignored (memoria matches memória) and vault references remain redacted as {{v:<id>}}. Returns {results, returned, total, truncated} capped at max_chars UTF-8 characters (~4 chars/token, default 8000 ≈ 2000 tokens); whole results beyond the cap are dropped (first result is always included even if it alone exceeds max_chars, signaling truncated=true).","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"namespace":{"type":"string"},"limit":{"type":"integer","default":10},"lambda":{"type":"number","default":0.7,"minimum":0.0,"maximum":1.0,"description":"MMR relevance-vs-diversity trade-off in [0.0, 1.0] (default 0.7; 1.0 = pure BM25 order)."},"max_chars":{"type":"integer","default":8000,"minimum":1,"description":"Max output JSON size in UTF-8 characters (~4 chars/token, default 8000 ≈ 2000 tokens). Whole results are dropped beyond the cap."}},"required":["query"]}},{"name":"memory_list","description":"List recent memories (redacted). Returns {results, returned, total, truncated} capped at max_chars UTF-8 characters (~4 chars/token, default 8000 ≈ 2000 tokens); whole results beyond the cap are dropped (first result is always included even if it alone exceeds max_chars, signaling truncated=true).","inputSchema":{"type":"object","properties":{"namespace":{"type":"string"},"limit":{"type":"integer","default":20},"max_chars":{"type":"integer","default":8000,"minimum":1,"description":"Max output JSON size in UTF-8 characters (~4 chars/token, default 8000 ≈ 2000 tokens). Whole results are dropped beyond the cap."}}}},{"name":"memory_delete","description":"Delete a memory by ID.","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}},{"name":"memory_stats","description":"Return storage, compression ratio, local vocabulary size, and sync state stats.","inputSchema":{"type":"object","properties":{}}},{"name":"vault_reveal","description":"Reveal the original value of a {{v:<id>}} placeholder stored in the separate vault DB. May be restricted by your harness.","inputSchema":{"type":"object","properties":{"ref_id":{"type":"string"}},"required":["ref_id"]}},{"name":"memory_sync","description":"Synchronize memories with Firebase Firestore as paginated deltas (id, namespace, tags, faithful content, updated_at, deleted tombstone). Base62 vocabulary and vault.db stay strictly local and are never synced.","inputSchema":{"type":"object","properties":{}}}]}"#
 }
 
 test "escape_str emits two-char escapes for control characters" {
@@ -334,10 +445,14 @@ let saved_ts = arg_i64(saved_obj.clone(), "updated_at") ?? 0
 assert saved_ts > 0
 assert saved_obj.get_view("score") is .Some(_)
 
-// 2. memory_search
+// 2. memory_search (wrapped in {results, returned, total, truncated})
 let search_req = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_search\",\"arguments\":{\"query\":\"blood\",\"namespace\":\"proj\",\"limit\":5}}}"
 let search_payload = extract_mcp_tool_text(handle_message(search_req))
-let search_arr = std.json.Value.parse(search_payload.clone())?
+let search_page = std.json.Value.parse(search_payload.clone())?
+assert (arg_i64(search_page.clone(), "returned") ?? -1) == 1
+assert (arg_i64(search_page.clone(), "total") ?? -1) == 1
+assert (arg_bool(search_page.clone(), "truncated") ?? true) == false
+let search_arr = search_page.get("results")?
 assert search_arr.len() == 1
 let hit = search_arr.at(0)?
 assert_no_internal_mcp_fields(hit.clone(), search_payload.clone())
@@ -354,10 +469,14 @@ let hit_score = match hit.get_view("score") {
 }
 assert hit_score
 
-// 3. memory_list
+// 3. memory_list (wrapped in {results, returned, total, truncated})
 let list_req = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_list\",\"arguments\":{\"namespace\":\"proj\",\"limit\":10}}}"
 let list_payload = extract_mcp_tool_text(handle_message(list_req))
-let list_arr = std.json.Value.parse(list_payload.clone())?
+let list_page = std.json.Value.parse(list_payload.clone())?
+assert (arg_i64(list_page.clone(), "returned") ?? -1) == 1
+assert (arg_i64(list_page.clone(), "total") ?? -1) == 1
+assert (arg_bool(list_page.clone(), "truncated") ?? true) == false
+let list_arr = list_page.get("results")?
 assert list_arr.len() == 1
 let listed = list_arr.at(0)?
 assert_no_internal_mcp_fields(listed.clone(), list_payload.clone())
@@ -383,6 +502,200 @@ let vault_sync_req = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"
 let vault_sync_raw = handle_message(vault_sync_req) ?? ""
 assert vault_sync_raw.contains("\"isError\":true")
 assert vault_sync_raw.contains("Vault sync is not supported")
+}
+}
+}
+
+test "mcp output cap: under cap returns all results without truncation signal" {
+provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Fixed } {
+provide {
+hemomnesis.store.MemoryStore.Sqlite("/mcp_under_cap.db"),
+hemomnesis.store.VaultStore.Sqlite("/mcp_under_cap_v.db"),
+hemomnesis.sync.RemoteSync.Noop,
+} {
+hemomnesis.store.MemoryStore.init()?
+hemomnesis.store.VaultStore.init()?
+
+let _ = hemomnesis.store.save("deploy alpha service note", "ops", "", true, "m_u1", 1000)?
+let _ = hemomnesis.store.save("deploy beta gateway note", "ops", "", true, "m_u2", 2000)?
+let _ = hemomnesis.store.save("deploy gamma metrics note", "ops", "", true, "m_u3", 3000)?
+
+let search_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_search\",\"arguments\":{\"query\":\"deploy\",\"namespace\":\"ops\",\"limit\":10}}}"
+let search_payload = extract_mcp_tool_text(handle_message(search_req))
+let search_page = std.json.Value.parse(search_payload.clone())?
+assert (arg_bool(search_page.clone(), "truncated") ?? true) == false
+assert (arg_i64(search_page.clone(), "returned") ?? 0) == 3
+assert (arg_i64(search_page.clone(), "total") ?? 0) == 3
+assert search_page.get("results")?.len() == 3u64
+assert utf8_char_len(search_payload) <= MCP_DEFAULT_MAX_CHARS
+
+let list_req = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_list\",\"arguments\":{\"namespace\":\"ops\",\"limit\":10,\"max_chars\":4000}}}"
+let list_payload = extract_mcp_tool_text(handle_message(list_req))
+let list_page = std.json.Value.parse(list_payload.clone())?
+assert (arg_bool(list_page.clone(), "truncated") ?? true) == false
+assert (arg_i64(list_page.clone(), "returned") ?? 0) == 3
+assert (arg_i64(list_page.clone(), "total") ?? 0) == 3
+assert list_page.get("results")?.len() == 3u64
+assert utf8_char_len(list_payload) <= 4000
+}
+}
+}
+
+test "mcp output cap: cap respected, whole results dropped, and truncation signaled" {
+provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Fixed } {
+provide {
+hemomnesis.store.MemoryStore.Sqlite("/mcp_cap_trunc.db"),
+hemomnesis.store.VaultStore.Sqlite("/mcp_cap_trunc_v.db"),
+hemomnesis.sync.RemoteSync.Noop,
+} {
+hemomnesis.store.MemoryStore.init()?
+hemomnesis.store.VaultStore.init()?
+
+let t1 = "deploy entry one with detailed production configuration checklist and observability alerts for cluster alpha"
+let t2 = "deploy entry two with detailed staging verification procedure and automated smoke validation for cluster beta"
+let t3 = "deploy entry three with detailed rollback documentation and incident recovery guidelines for cluster gamma"
+let t4 = "deploy entry four with detailed canary rollout thresholds and error budget tracking for cluster delta"
+let t5 = "deploy entry five with detailed release approval workflow and postmortem summary notes for cluster epsilon"
+
+let _ = hemomnesis.store.save(t1.clone(), "cap", "t", true, "m_c1", 1000)?
+let _ = hemomnesis.store.save(t2.clone(), "cap", "t", true, "m_c2", 2000)?
+let _ = hemomnesis.store.save(t3.clone(), "cap", "t", true, "m_c3", 3000)?
+let _ = hemomnesis.store.save(t4.clone(), "cap", "t", true, "m_c4", 4000)?
+let _ = hemomnesis.store.save(t5.clone(), "cap", "t", true, "m_c5", 5000)?
+
+// Cap of 550 chars fits ~2 whole entries but not all 5 (~1100+ chars).
+let cap: i64 = 550
+let search_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_search\",\"arguments\":{\"query\":\"deploy\",\"namespace\":\"cap\",\"limit\":5,\"max_chars\":550}}}"
+let search_payload = extract_mcp_tool_text(handle_message(search_req))
+assert utf8_char_len(search_payload.clone()) <= cap
+let search_page = std.json.Value.parse(search_payload)?
+assert (arg_bool(search_page.clone(), "truncated") ?? false) == true
+let s_ret = arg_i64(search_page.clone(), "returned") ?? 0
+let s_tot = arg_i64(search_page.clone(), "total") ?? 0
+assert s_tot == 5
+assert s_ret >= 1 && s_ret < 5
+let s_res = search_page.get("results")?
+assert s_res.len().to_i64() == s_ret
+// Every returned memory text must be completely intact (never sliced mid-string).
+let si: u64 = 0u64
+while si < s_res.len() {
+let item = s_res.at(si)?
+let txt = arg_str(item, "text") ?? ""
+assert txt == t1 || txt == t2 || txt == t3 || txt == t4 || txt == t5
+si = si + 1u64
+}
+
+// Same cap enforcement on memory_list.
+let list_req = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_list\",\"arguments\":{\"namespace\":\"cap\",\"limit\":5,\"max_chars\":550}}}"
+let list_payload = extract_mcp_tool_text(handle_message(list_req))
+assert utf8_char_len(list_payload.clone()) <= cap
+let list_page = std.json.Value.parse(list_payload)?
+assert (arg_bool(list_page.clone(), "truncated") ?? false) == true
+let l_ret = arg_i64(list_page.clone(), "returned") ?? 0
+let l_tot = arg_i64(list_page.clone(), "total") ?? 0
+assert l_tot == 5
+assert l_ret >= 1 && l_ret < 5
+let l_res = list_page.get("results")?
+assert l_res.len().to_i64() == l_ret
+// memory_list is newest-first, so m_c5 (t5) must be first and intact.
+assert (arg_str(l_res.at(0u64)?, "text") ?? "") == t5
+
+// Non-positive max_chars is rejected cleanly.
+let bad_req = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_list\",\"arguments\":{\"max_chars\":0}}}"
+let bad_raw = handle_message(bad_req) ?? ""
+assert bad_raw.contains("\"isError\":true")
+}
+}
+}
+
+test "mcp output cap: single oversized first result still returned whole with truncated=true" {
+provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Fixed } {
+provide {
+hemomnesis.store.MemoryStore.Sqlite("/mcp_oversized.db"),
+hemomnesis.store.VaultStore.Sqlite("/mcp_oversized_v.db"),
+hemomnesis.sync.RemoteSync.Noop,
+} {
+hemomnesis.store.MemoryStore.init()?
+hemomnesis.store.VaultStore.init()?
+
+let long_text = "Memória extensa de produção com descrição detalhada do protocolo de recuperação, verificação de integridade, migração de schema, monitoramento de latência e procedimentos de auditoria completos para garantir que nenhum conteúdo seja cortado no meio da string JSON."
+let _ = hemomnesis.store.save(long_text.clone(), "big", "long", true, "m_big1", 1000)?
+
+// Cap (120 chars) is strictly smaller than the single memory's JSON payload.
+let search_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_search\",\"arguments\":{\"query\":\"producao auditoria\",\"namespace\":\"big\",\"limit\":5,\"max_chars\":120}}}"
+let search_payload = extract_mcp_tool_text(handle_message(search_req))
+assert utf8_char_len(search_payload.clone()) > 120
+let search_page = std.json.Value.parse(search_payload)?
+assert (arg_bool(search_page.clone(), "truncated") ?? false) == true
+assert (arg_i64(search_page.clone(), "returned") ?? 0) == 1
+assert (arg_i64(search_page.clone(), "total") ?? 0) == 1
+let s_res = search_page.get("results")?
+assert s_res.len() == 1u64
+assert (arg_str(s_res.at(0u64)?, "id") ?? "") == "m_big1"
+assert (arg_str(s_res.at(0u64)?, "text") ?? "") == long_text
+
+let list_req = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_list\",\"arguments\":{\"namespace\":\"big\",\"limit\":5,\"max_chars\":120}}}"
+let list_payload = extract_mcp_tool_text(handle_message(list_req))
+assert utf8_char_len(list_payload.clone()) > 120
+let list_page = std.json.Value.parse(list_payload)?
+assert (arg_bool(list_page.clone(), "truncated") ?? false) == true
+assert (arg_i64(list_page.clone(), "returned") ?? 0) == 1
+assert (arg_i64(list_page.clone(), "total") ?? 0) == 1
+let l_res = list_page.get("results")?
+assert l_res.len() == 1u64
+assert (arg_str(l_res.at(0u64)?, "text") ?? "") == long_text
+}
+}
+}
+
+test "mcp memory_search lambda arg and tools/list manifest" {
+provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Fixed } {
+provide {
+hemomnesis.store.MemoryStore.Sqlite("/mcp_mmr.db"),
+hemomnesis.store.VaultStore.Sqlite("/mcp_mmr_v.db"),
+hemomnesis.sync.RemoteSync.Noop,
+} {
+hemomnesis.store.MemoryStore.init()?
+hemomnesis.store.VaultStore.init()?
+
+// 3 near-duplicates (length 6) + 1 diverse doc (length 7, slightly lower BM25).
+let _ = hemomnesis.store.save("deploy pipeline production server docker alpha", "mmr", "", true, "m_d1", 500)?
+let _ = hemomnesis.store.save("deploy pipeline production server docker beta", "mmr", "", true, "m_d2", 400)?
+let _ = hemomnesis.store.save("deploy pipeline production server docker gamma", "mmr", "", true, "m_d3", 300)?
+let _ = hemomnesis.store.save("deploy checklist rollback canary metrics staging notes", "mmr", "", true, "m_div", 200)?
+
+// Default lambda (0.7): m_div enters top-3 ahead of near-duplicates.
+let def_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_search\",\"arguments\":{\"query\":\"deploy\",\"namespace\":\"mmr\",\"limit\":3}}}"
+let def_page = std.json.Value.parse(extract_mcp_tool_text(handle_message(def_req)))?
+let def_res = def_page.get("results")?
+assert def_res.len() == 3u64
+assert (arg_str(def_res.at(0u64)?, "id") ?? "") == "m_d1"
+assert (arg_str(def_res.at(1u64)?, "id") ?? "") == "m_div"
+assert (arg_str(def_res.at(2u64)?, "id") ?? "") == "m_d2"
+
+// lambda = 1 (integer) and 1.0 (float) reproduce pure BM25 order [m_d1, m_d2, m_d3].
+let bm25_req = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_search\",\"arguments\":{\"query\":\"deploy\",\"namespace\":\"mmr\",\"limit\":3,\"lambda\":1}}}"
+let bm25_page = std.json.Value.parse(extract_mcp_tool_text(handle_message(bm25_req)))?
+let bm25_res = bm25_page.get("results")?
+assert bm25_res.len() == 3u64
+assert (arg_str(bm25_res.at(0u64)?, "id") ?? "") == "m_d1"
+assert (arg_str(bm25_res.at(1u64)?, "id") ?? "") == "m_d2"
+assert (arg_str(bm25_res.at(2u64)?, "id") ?? "") == "m_d3"
+
+// tools/list manifest is valid JSON and exposes lambda + max_chars.
+let manifest_raw = handle_message("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}") ?? ""
+let manifest_rpc = std.json.Value.parse(manifest_raw)?
+let tools = manifest_rpc.get("result")?.get("tools")?
+assert tools.len() == 7u64
+let search_tool = tools.at(1u64)?
+assert (arg_str(search_tool.clone(), "name") ?? "") == "memory_search"
+let search_props = search_tool.get("inputSchema")?.get("properties")?
+assert search_props.get_view("lambda") is .Some(_)
+assert search_props.get_view("max_chars") is .Some(_)
+let list_tool = tools.at(2u64)?
+assert (arg_str(list_tool.clone(), "name") ?? "") == "memory_list"
+let list_props = list_tool.get("inputSchema")?.get("properties")?
+assert list_props.get_view("max_chars") is .Some(_)
 }
 }
 }

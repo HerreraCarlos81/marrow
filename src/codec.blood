@@ -632,6 +632,174 @@ pub const BM25_K1: f64 = 1.2
 /// Standard Okapi BM25 document-length normalization constant.
 pub const BM25_B: f64 = 0.75
 
+/// Default Maximal Marginal Relevance (MMR) trade-off parameter:
+/// 0.7 relevance vs 0.3 diversity against already-selected results.
+/// lambda = 1.0 disables diversification and reproduces pure BM25 order;
+/// lambda = 0.0 maximizes diversity after the #1 BM25 winner.
+pub const MMR_DEFAULT_LAMBDA: f64 = 0.7
+
+/// Clamps an MMR lambda value into [0.0, 1.0], falling back to
+/// `MMR_DEFAULT_LAMBDA` on NaN.
+pub fn clamp_mmr_lambda(lambda: f64) -> f64 {
+if lambda != lambda {
+return MMR_DEFAULT_LAMBDA
+}
+if lambda < 0.0 {
+return 0.0
+}
+if lambda > 1.0 {
+return 1.0
+}
+lambda
+}
+
+/// Extracts the deduplicated set of encoded tokens (Base62 word codes and
+/// `{{v:...}}` vault placeholders) from an encoded memory payload.
+pub fn encoded_code_set(encoded: str) -> Map<str, bool> {
+let set: Map<str, bool> = Map.new()
+if encoded.len() == 0 {
+return set
+}
+for tok in encoded.split_whitespace() {
+set.insert(tok.clone(), true)
+}
+set
+}
+
+/// Computes Jaccard similarity `|A ∩ B| / |A ∪ B|` in `[0.0, 1.0]` between two
+/// deduplicated encoded-code sets. Returns `0.0` if both sets are empty.
+pub fn code_set_jaccard(a: Map<str, bool>, b: Map<str, bool>) -> f64 {
+let a_len = a.len()
+let b_len = b.len()
+if a_len == 0 && b_len == 0 {
+return 0.0
+}
+if a_len == 0 || b_len == 0 {
+return 0.0
+}
+let inter: u64 = 0u64
+if a_len <= b_len {
+for k in a.keys() {
+if b.get_cloned(k.clone()) is .Some(_) {
+inter = inter + 1u64
+}
+}
+} else {
+for k in b.keys() {
+if a.get_cloned(k.clone()) is .Some(_) {
+inter = inter + 1u64
+}
+}
+}
+let union = a_len + b_len - inter
+if union == 0 {
+0.0
+} else {
+inter.to_f64() / union.to_f64()
+}
+}
+
+/// Convenience helper: Jaccard similarity between the encoded-code sets of two
+/// encoded memory strings.
+pub fn encoded_jaccard(encoded_a: str, encoded_b: str) -> f64 {
+code_set_jaccard(encoded_code_set(encoded_a), encoded_code_set(encoded_b))
+}
+
+/// Selects up to `limit` candidate indices using Maximal Marginal Relevance (MMR):
+///   `MMR(d) = lambda * norm_rel(d) - (1 - lambda) * max_{s in S} Jaccard(codes(d), codes(s))`
+///
+/// Precondition: `bm25_scores` and `code_sets` are aligned and already ordered
+/// in pure BM25 order (`score DESC, updated_at DESC, row_id DESC`) with positive
+/// scores (`bm25_scores[0] > 0.0`).
+///
+/// - Relevance is max-normalized (`score / bm25_scores[0]`) into `(0.0, 1.0]` so
+///   it shares the `[0.0, 1.0]` scale of Jaccard similarity regardless of query
+///   length or corpus IDF magnitude.
+/// - The #1 BM25 candidate (index 0) is always selected first.
+/// - `lambda == 1.0` short-circuits directly to `[0, 1, ..., k-1]` (exact BM25 order).
+/// - Exact MMR score ties break by smaller index (preserving BM25 order / recency).
+pub fn mmr_select_indices(
+bm25_scores: Vec<f64>,
+code_sets: Vec<Map<str, bool>>,
+limit: i64,
+lambda: f64,
+) -> Vec<u64> {
+let n = bm25_scores.len()
+if limit <= 0 || n == 0u64 {
+return []
+}
+let k_u64 = limit.to_u64()
+let k = if k_u64 < n { k_u64 } else { n }
+let lam = clamp_mmr_lambda(lambda)
+
+// Pure BM25 order when lambda >= 1.0 or only 1 result is needed.
+if lam >= 1.0 || k == 1u64 {
+let out: Vec<u64> = []
+let i: u64 = 0u64
+while i < k {
+out.push(i)
+i = i + 1u64
+}
+return out
+}
+
+let max_score = bm25_scores[0]
+let norm_rel: Vec<f64> = []
+let used: Vec<bool> = []
+let max_sim: Vec<f64> = []
+let i: u64 = 0u64
+while i < n {
+let nr = if max_score > 0.0 { bm25_scores[i] / max_score } else { 0.0 }
+norm_rel.push(nr)
+used.push(false)
+max_sim.push(0.0)
+i = i + 1u64
+}
+
+let selected: Vec<u64> = [0u64]
+used[0u64] = true
+let last_picked: u64 = 0u64
+
+while selected.len() < k {
+// Incrementally update max similarity against the most recently selected item.
+let idx: u64 = 0u64
+while idx < n {
+if !used[idx] {
+let sim = code_set_jaccard(code_sets[idx].clone(), code_sets[last_picked].clone())
+if sim > max_sim[idx] {
+max_sim[idx] = sim
+}
+}
+idx = idx + 1u64
+}
+
+// Pick the unselected candidate maximizing MMR (ties break by smaller index = BM25 rank).
+let found = false
+let best_idx: u64 = 0u64
+let best_mmr: f64 = 0.0
+let j: u64 = 0u64
+while j < n {
+if !used[j] {
+let mmr = lam * norm_rel[j] - (1.0 - lam) * max_sim[j]
+if !found || mmr > best_mmr {
+found = true
+best_idx = j
+best_mmr = mmr
+}
+}
+j = j + 1u64
+}
+if !found {
+break
+}
+used[best_idx] = true
+selected.push(best_idx)
+last_picked = best_idx
+}
+
+selected
+}
+
 /// Document token length and per-code term frequencies extracted from an encoded memory.
 pub struct EncodedTermStats {
 pub doc_len: i64,
@@ -1076,4 +1244,42 @@ assert stats.doc_len == 5
 assert stats.term_freqs.get_cloned("0") == .Some(3)
 assert stats.term_freqs.get_cloned("1") == .Some(1)
 assert stats.term_freqs.get_cloned("{{v:k1}}") == .Some(1)
+}
+
+test "mmr math: jaccard code-set similarity, clamping, and selection" {
+// Jaccard edge cases: empty, identical, disjoint, deduplicated duplicates, partial overlap.
+assert encoded_jaccard("", "") == 0.0
+assert encoded_jaccard("0 1", "") == 0.0
+assert encoded_jaccard("0 1 2", "0 1 2") == 1.0
+assert encoded_jaccard("0 0 1 1", "0 1") == 1.0
+assert encoded_jaccard("0 1", "2 3") == 0.0
+assert encoded_jaccard("0 1 2", "0 1 3") == 0.5
+assert encoded_jaccard("0 1 2", "0 1 3") == encoded_jaccard("0 1 3", "0 1 2")
+
+// Clamping into [0.0, 1.0], NaN -> default 0.7.
+assert clamp_mmr_lambda(-0.5) == 0.0
+assert clamp_mmr_lambda(1.5) == 1.0
+assert clamp_mmr_lambda(0.7) == 0.7
+assert clamp_mmr_lambda(0.0 / 0.0) == MMR_DEFAULT_LAMBDA
+
+// 3 near-duplicates (indices 0,1,2) + 1 diverse relevant doc (index 3, slightly lower BM25).
+let scores: Vec<f64> = [1.0, 0.99, 0.98, 0.90]
+let sets: Vec<Map<str, bool>> = [
+encoded_code_set("0 1 2 3 4 5"),
+encoded_code_set("0 1 2 3 4 6"),
+encoded_code_set("0 1 2 3 4 7"),
+encoded_code_set("0 8 9 a b c"),
+]
+
+// lambda = 1.0 reproduces exact BM25 order [0, 1, 2].
+let pure = mmr_select_indices(scores.clone(), sets.clone(), 3, 1.0)
+assert pure.len() == 3u64
+assert pure[0u64] == 0u64 && pure[1u64] == 1u64 && pure[2u64] == 2u64
+
+// Default lambda (0.7) promotes the diverse doc (index 3) ahead of near-duplicates.
+let div = mmr_select_indices(scores, sets, 3, MMR_DEFAULT_LAMBDA)
+assert div.len() == 3u64
+assert div[0u64] == 0u64
+assert div[1u64] == 3u64
+assert div[2u64] == 1u64
 }
