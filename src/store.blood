@@ -30,6 +30,9 @@ fn list_unsynced_memories() -> Vec<hemomnesis.types.MemoryRecord> fails { hemomn
 fn delete_memory(id: str) -> bool fails { hemomnesis.types.HemomnesisError }
 /// Soft-deletes a live memory by recording a tombstone at an explicit timestamp (ms).
 fn delete_memory_at(id: str, now_ts: i64) -> bool fails { hemomnesis.types.HemomnesisError }
+/// Searches live memories using the inverted postings index and BM25 ranking
+/// multiplied by match weights (exact 1.0, morph 0.7, fuzzy 0.5/0.4/0.3).
+fn search_memories(query: str, ns: Option<str>, limit: i64) -> Vec<hemomnesis.types.DecodedMemory> fails { hemomnesis.types.HemomnesisError }
 fn get_stats(vault_count: i64) -> hemomnesis.types.MemoryStats fails { hemomnesis.types.HemomnesisError }
 }
 
@@ -73,6 +76,24 @@ key TEXT PRIMARY KEY,
 value TEXT NOT NULL
 );
 INSERT OR IGNORE INTO meta(key, value) VALUES('vocab_epoch', '0');
+
+CREATE TABLE IF NOT EXISTS postings (
+code TEXT NOT NULL,
+memory_id TEXT NOT NULL,
+tf INTEGER NOT NULL,
+PRIMARY KEY (code, memory_id)
+);
+CREATE INDEX IF NOT EXISTS idx_postings_memory ON postings(memory_id);
+
+CREATE TABLE IF NOT EXISTS doc_stats (
+memory_id TEXT PRIMARY KEY,
+doc_len INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS term_stats (
+code TEXT PRIMARY KEY,
+df INTEGER NOT NULL
+);
 "#
 
 const VAULT_SCHEMA: str = r#"
@@ -98,6 +119,623 @@ priv struct MemoryStateRow {
 pub id: str,
 pub updated_at: i64,
 pub deleted: i64,
+}
+
+@derive(sql.Row)
+priv struct DocLenRow { pub doc_len: i64 }
+
+@derive(sql.Row)
+priv struct CodeRow { pub code: str }
+
+@derive(sql.Row)
+priv struct MetaValueRow { pub value: str }
+
+@derive(sql.Row)
+priv struct IdEncodedRow { pub id: str, pub encoded: str }
+
+@derive(sql.Row)
+priv struct TermDfRow { pub code: str, pub df: i64 }
+
+@derive(sql.Row)
+priv struct PostingCandidateRow {
+pub code: str,
+pub memory_id: str,
+pub tf: i64,
+pub doc_len: i64,
+pub updated_at: i64,
+pub row_id: i64,
+}
+
+@derive(sql.Row)
+priv struct TableNameRow { pub name: str }
+
+@derive(sql.Row)
+priv struct VocabPairRow { pub code: str, pub word: str }
+
+const INDEX_VERSION: str = "1"
+const SQL_IN_CHUNK_SIZE: u64 = 500u64
+
+priv fn table_exists(name: str) -> bool needs { sql.Db } fails { sql.Error } {
+let rows = sql"SELECT name FROM sqlite_master WHERE type = 'table' AND name = $name LIMIT 1"
+.query_as<TableNameRow>()?
+rows.len() > 0
+}
+
+priv fn index_tables_exist() -> bool needs { sql.Db } fails { sql.Error } {
+table_exists("meta")?
+&& table_exists("postings")?
+&& table_exists("doc_stats")?
+&& table_exists("term_stats")?
+}
+
+priv fn create_index_tables_in_db() needs { sql.Db } fails { sql.Error } {
+let _ = sql"CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)".exec()?
+let _ = sql"CREATE TABLE IF NOT EXISTS postings (code TEXT NOT NULL, memory_id TEXT NOT NULL, tf INTEGER NOT NULL, PRIMARY KEY (code, memory_id))".exec()?
+let _ = sql"CREATE INDEX IF NOT EXISTS idx_postings_memory ON postings(memory_id)".exec()?
+let _ = sql"CREATE TABLE IF NOT EXISTS doc_stats (memory_id TEXT PRIMARY KEY, doc_len INTEGER NOT NULL)".exec()?
+let _ = sql"CREATE TABLE IF NOT EXISTS term_stats (code TEXT PRIMARY KEY, df INTEGER NOT NULL)".exec()?
+}
+
+priv fn read_meta_str(key: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+let rows = sql"SELECT value FROM meta WHERE key = $key LIMIT 1".query_as<MetaValueRow>()?
+if rows.len() == 0 { .None } else { .Some(rows[0].value.clone()) }
+}
+
+priv fn write_meta_str(key: str, value: str) needs { sql.Db } fails { sql.Error } {
+let _ = sql"INSERT INTO meta(key, value) VALUES($key, $value) ON CONFLICT(key) DO UPDATE SET value = excluded.value".exec()?
+}
+
+priv fn read_corpus_stats_in_db() -> (i64, i64) needs { sql.Db } fails { sql.Error } {
+let dc = match read_meta_str("index_doc_count")? {
+.Some(s) => std.num.parse_i64(s) ?? 0
+.None => 0
+}
+let tt = match read_meta_str("index_total_tokens")? {
+.Some(s) => std.num.parse_i64(s) ?? 0
+.None => 0
+}
+(dc, tt)
+}
+
+priv fn write_index_meta_in_db(doc_count: i64, total_tokens: i64) needs { sql.Db } fails { sql.Error } {
+write_meta_str("index_version", INDEX_VERSION)?
+write_meta_str("index_doc_count", "${doc_count}")?
+write_meta_str("index_total_tokens", "${total_tokens}")?
+}
+
+priv fn live_memory_count_in_db() -> i64 needs { sql.Db } fails { sql.Error } {
+if has_deleted_column()? {
+sql"SELECT COUNT(*) AS c FROM memories WHERE deleted = 0".query_as<CountRow>()?[0].c
+} else {
+sql"SELECT COUNT(*) AS c FROM memories".query_as<CountRow>()?[0].c
+}
+}
+
+priv fn is_index_ready() -> bool needs { sql.Db } fails { sql.Error } {
+if !index_tables_exist()? {
+return false
+}
+if read_meta_str("index_version")? != .Some(INDEX_VERSION) {
+return false
+}
+let (doc_count, _) = read_corpus_stats_in_db()?
+let live_count = live_memory_count_in_db()?
+if doc_count != live_count {
+return false
+}
+let ds_count = sql"SELECT COUNT(*) AS c FROM doc_stats".query_as<CountRow>()?[0].c
+ds_count == live_count
+}
+
+priv fn rebuild_index_in_tx() needs { sql.Db } fails { sql.Error } {
+create_index_tables_in_db()?
+let _ = sql"DELETE FROM postings".exec()?
+let _ = sql"DELETE FROM doc_stats".exec()?
+let _ = sql"DELETE FROM term_stats".exec()?
+
+let live_rows = if has_deleted_column()? {
+sql"SELECT id, encoded FROM memories WHERE deleted = 0".query_as<IdEncodedRow>()?
+} else {
+sql"SELECT id, encoded FROM memories".query_as<IdEncodedRow>()?
+}
+
+let doc_count: i64 = 0
+let total_tokens: i64 = 0
+let df_map: Map<str, i64> = Map.new()
+
+for row in live_rows {
+let stats = hemomnesis.codec.encoded_term_stats(row.encoded)
+let mid = row.id.clone()
+let dl = stats.doc_len
+let _ = sql"INSERT INTO doc_stats(memory_id, doc_len) VALUES($mid, $dl)".exec()?
+doc_count = doc_count + 1
+total_tokens = total_tokens + dl
+
+for code in stats.term_freqs.keys() {
+let tf = stats.term_freqs.get_cloned(code) ?? 0
+if tf > 0 {
+let c = code.clone()
+let _ = sql"INSERT INTO postings(code, memory_id, tf) VALUES($c, $mid, $tf)".exec()?
+let prev_df = df_map.get_cloned(code) ?? 0
+df_map.insert(code.clone(), prev_df + 1)
+}
+}
+}
+
+for code in df_map.keys() {
+let df = df_map.get_cloned(code.clone()) ?? 0
+if df > 0 {
+let c = code.clone()
+let _ = sql"INSERT INTO term_stats(code, df) VALUES($c, $df)".exec()?
+}
+}
+
+write_index_meta_in_db(doc_count, total_tokens)?
+}
+
+priv fn ensure_index_in_tx() needs { sql.Db } fails { sql.Error } {
+if !is_index_ready()? {
+rebuild_index_in_tx()?
+}
+}
+
+priv fn ensure_index_ready() needs { sql.Db } fails { sql.Error } {
+if is_index_ready()? {
+return
+}
+let tx_id = sql.Db.begin(sql.TxMode.Immediate)?
+try {
+provide { sql.InTx(tx_id) } {
+if !is_index_ready()? {
+rebuild_index_in_tx()?
+}
+}
+sql.Db.commit(tx_id)?
+} catch { e => {
+let _ = try { sql.Db.rollback(tx_id)? } catch { _ => () }
+fail e
+} }
+}
+
+priv fn index_remove_memory_in_tx(memory_id: str) needs { sql.Db } fails { sql.Error } {
+let mid = memory_id.clone()
+let ds_rows = sql"SELECT doc_len FROM doc_stats WHERE memory_id = $mid LIMIT 1"
+.query_as<DocLenRow>()?
+if ds_rows.len() == 0 {
+return
+}
+let old_len = ds_rows[0].doc_len
+let old_codes = sql"SELECT code FROM postings WHERE memory_id = $mid"
+.query_as<CodeRow>()?
+let _ = sql"DELETE FROM postings WHERE memory_id = $mid".exec()?
+for row in old_codes {
+let c = row.code
+let _ = sql"UPDATE term_stats SET df = df - 1 WHERE code = $c".exec()?
+let _ = sql"DELETE FROM term_stats WHERE code = $c AND df <= 0".exec()?
+}
+let _ = sql"DELETE FROM doc_stats WHERE memory_id = $mid".exec()?
+let (doc_count, total_tokens) = read_corpus_stats_in_db()?
+let new_count = if doc_count > 0 { doc_count - 1 } else { 0 }
+let new_tokens = if total_tokens >= old_len { total_tokens - old_len } else { 0 }
+write_index_meta_in_db(new_count, new_tokens)?
+}
+
+priv fn index_upsert_memory_in_tx(memory_id: str, encoded: str) needs { sql.Db } fails { sql.Error } {
+index_remove_memory_in_tx(memory_id)?
+
+let stats = hemomnesis.codec.encoded_term_stats(encoded)
+let dl = stats.doc_len
+let mid = memory_id.clone()
+let _ = sql"INSERT INTO doc_stats(memory_id, doc_len) VALUES($mid, $dl)".exec()?
+
+for code in stats.term_freqs.keys() {
+let tf = stats.term_freqs.get_cloned(code) ?? 0
+if tf > 0 {
+let c = code.clone()
+let _ = sql"INSERT INTO postings(code, memory_id, tf) VALUES($c, $mid, $tf)".exec()?
+let _ = sql"INSERT INTO term_stats(code, df) VALUES($c, 1) ON CONFLICT(code) DO UPDATE SET df = df + 1".exec()?
+}
+}
+
+let (doc_count, total_tokens) = read_corpus_stats_in_db()?
+write_index_meta_in_db(doc_count + 1, total_tokens + dl)?
+}
+
+priv fn lookup_vocab_by_words(words: Vec<str>) -> Map<str, str> needs { sql.Db } fails { sql.Error } {
+let out: Map<str, str> = Map.new()
+let i: u64 = 0u64
+while i < words.len() {
+let end = if i + SQL_IN_CHUNK_SIZE < words.len() { i + SQL_IN_CHUNK_SIZE } else { words.len() }
+let chunk = words.slice(i, end)
+let in_words = sql.list(chunk.view_of())
+let rows = sql"SELECT code, word FROM vocab WHERE word IN $in_words".query_as<VocabPairRow>()?
+for r in rows {
+out.insert(r.word.clone(), r.code.clone())
+}
+i = end
+}
+out
+}
+
+priv fn lookup_vocab_by_codes(codes: Vec<str>) -> Map<str, str> needs { sql.Db } fails { sql.Error } {
+let out: Map<str, str> = Map.new()
+let i: u64 = 0u64
+while i < codes.len() {
+let end = if i + SQL_IN_CHUNK_SIZE < codes.len() { i + SQL_IN_CHUNK_SIZE } else { codes.len() }
+let chunk = codes.slice(i, end)
+let in_codes = sql.list(chunk.view_of())
+let rows = sql"SELECT code, word FROM vocab WHERE code IN $in_codes".query_as<VocabPairRow>()?
+for r in rows {
+out.insert(r.code.clone(), r.word.clone())
+}
+i = end
+}
+out
+}
+
+priv fn resolve_query_terms_in_db(
+parsed: Vec<hemomnesis.codec.ParsedQueryToken>,
+) -> Vec<hemomnesis.codec.QueryTerm> needs { sql.Db } fails { sql.Error } {
+let query_words: Vec<str> = []
+for tok in parsed {
+if tok is hemomnesis.codec.ParsedQueryToken.Word { word } {
+query_words.push(word.clone())
+}
+}
+let word_to_code = lookup_vocab_by_words(query_words.clone())?
+
+// Targeted lookup for morphological variants of known words (no full vocab scan).
+let morph_words: Vec<str> = []
+let morph_seen: Map<str, bool> = Map.new()
+let needs_fuzzy = false
+for word in query_words {
+if word_to_code.get_cloned(word.clone()) is .Some(_) {
+for v in hemomnesis.codec.morph_variants(word.clone()) {
+if !(word_to_code.get_cloned(v.clone()) is .Some(_)) && !(morph_seen.get_cloned(v.clone()) is .Some(_)) {
+morph_seen.insert(v.clone(), true)
+morph_words.push(v.clone())
+}
+}
+} else if hemomnesis.codec.is_fuzzy_eligible(word.clone()) {
+needs_fuzzy = true
+}
+}
+if morph_words.len() > 0 {
+let morph_map = lookup_vocab_by_words(morph_words)?
+for w in morph_map.keys() {
+if morph_map.get_cloned(w.clone()) is .Some(c) {
+word_to_code.insert(w.clone(), c)
+}
+}
+}
+
+// Only load the full vocabulary lazily when an unknown word needs fuzzy expansion.
+let full_vocab: Option<hemomnesis.types.VocabIndex> = if needs_fuzzy {
+let entries = sql"SELECT code, word, seq, is_canonical FROM vocab ORDER BY seq ASC"
+.query_as<hemomnesis.types.VocabEntry>()?
+.Some(hemomnesis.types.VocabIndex.from_entries(entries))
+} else {
+.None
+}
+
+let terms: Vec<hemomnesis.codec.QueryTerm> = []
+for tok in parsed {
+match tok {
+hemomnesis.codec.ParsedQueryToken.VaultPlaceholder { token } => {
+terms.push(hemomnesis.codec.QueryTerm {
+candidates: [hemomnesis.codec.WeightedCode { code: token.clone(), weight: 1.0 }],
+})
+}
+hemomnesis.codec.ParsedQueryToken.Word { word } => {
+if word_to_code.get_cloned(word.clone()) is .Some(code) {
+terms.push(hemomnesis.codec.known_term_from_map(word.clone(), code, word_to_code.clone()))
+} else if full_vocab is .Some(fv) {
+if hemomnesis.codec.fuzzy_term_from_vocab(word.clone(), fv.clone()) is .Some(term) {
+terms.push(term)
+}
+}
+}
+}
+}
+terms
+}
+
+priv fn fetch_term_dfs(codes: Vec<str>) -> Map<str, i64> needs { sql.Db } fails { sql.Error } {
+let out: Map<str, i64> = Map.new()
+let i: u64 = 0u64
+while i < codes.len() {
+let end = if i + SQL_IN_CHUNK_SIZE < codes.len() { i + SQL_IN_CHUNK_SIZE } else { codes.len() }
+let chunk = codes.slice(i, end)
+let in_codes = sql.list(chunk.view_of())
+let rows = sql"SELECT code, df FROM term_stats WHERE code IN $in_codes".query_as<TermDfRow>()?
+for r in rows {
+out.insert(r.code.clone(), r.df)
+}
+i = end
+}
+out
+}
+
+priv fn fetch_posting_candidates(
+codes: Vec<str>,
+ns: Option<str>,
+has_d: bool,
+) -> Vec<PostingCandidateRow> needs { sql.Db } fails { sql.Error } {
+let out: Vec<PostingCandidateRow> = []
+let i: u64 = 0u64
+while i < codes.len() {
+let end = if i + SQL_IN_CHUNK_SIZE < codes.len() { i + SQL_IN_CHUNK_SIZE } else { codes.len() }
+let chunk = codes.slice(i, end)
+let in_codes = sql.list(chunk.view_of())
+let rows = match ns.clone() {
+.Some(ns_filter) => if has_d {
+sql"SELECT p.code, p.memory_id, p.tf, d.doc_len, m.updated_at, m.rowid AS row_id FROM postings p JOIN doc_stats d ON d.memory_id = p.memory_id JOIN memories m ON m.id = p.memory_id WHERE p.code IN $in_codes AND m.namespace = $ns_filter AND m.deleted = 0"
+.query_as<PostingCandidateRow>()?
+} else {
+sql"SELECT p.code, p.memory_id, p.tf, d.doc_len, m.updated_at, m.rowid AS row_id FROM postings p JOIN doc_stats d ON d.memory_id = p.memory_id JOIN memories m ON m.id = p.memory_id WHERE p.code IN $in_codes AND m.namespace = $ns_filter"
+.query_as<PostingCandidateRow>()?
+}
+.None => if has_d {
+sql"SELECT p.code, p.memory_id, p.tf, d.doc_len, m.updated_at, m.rowid AS row_id FROM postings p JOIN doc_stats d ON d.memory_id = p.memory_id JOIN memories m ON m.id = p.memory_id WHERE p.code IN $in_codes AND m.deleted = 0"
+.query_as<PostingCandidateRow>()?
+} else {
+sql"SELECT p.code, p.memory_id, p.tf, d.doc_len, m.updated_at, m.rowid AS row_id FROM postings p JOIN doc_stats d ON d.memory_id = p.memory_id JOIN memories m ON m.id = p.memory_id WHERE p.code IN $in_codes"
+.query_as<PostingCandidateRow>()?
+}
+}
+for r in rows {
+out.push(r.clone())
+}
+i = end
+}
+out
+}
+
+priv fn select_memories_by_ids(
+ids: Vec<str>,
+has_c: bool,
+has_d: bool,
+) -> Map<str, hemomnesis.types.MemoryRecord> needs { sql.Db } fails { sql.Error } {
+let out: Map<str, hemomnesis.types.MemoryRecord> = Map.new()
+let i: u64 = 0u64
+while i < ids.len() {
+let end = if i + SQL_IN_CHUNK_SIZE < ids.len() { i + SQL_IN_CHUNK_SIZE } else { ids.len() }
+let chunk = ids.slice(i, end)
+let in_ids = sql.list(chunk.view_of())
+let rows = if has_c && has_d {
+sql"SELECT id, namespace, tags, encoded, content, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced, deleted FROM memories WHERE id IN $in_ids AND deleted = 0"
+.query_as<hemomnesis.types.MemoryRecord>()?
+} else if !has_c && has_d {
+sql"SELECT id, namespace, tags, encoded, NULL AS content, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced, deleted FROM memories WHERE id IN $in_ids AND deleted = 0"
+.query_as<hemomnesis.types.MemoryRecord>()?
+} else if has_c && !has_d {
+sql"SELECT id, namespace, tags, encoded, content, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced, 0 AS deleted FROM memories WHERE id IN $in_ids"
+.query_as<hemomnesis.types.MemoryRecord>()?
+} else {
+sql"SELECT id, namespace, tags, encoded, NULL AS content, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced, 0 AS deleted FROM memories WHERE id IN $in_ids"
+.query_as<hemomnesis.types.MemoryRecord>()?
+}
+for r in rows {
+out.insert(r.id.clone(), r.clone())
+}
+i = end
+}
+out
+}
+
+priv struct CandidateDoc {
+memory_id: str,
+doc_len: i64,
+updated_at: i64,
+row_id: i64,
+tfs: Map<str, i64>,
+}
+
+priv fn candidate_beats(
+score_a: f64,
+ts_a: i64,
+row_a: i64,
+score_b: f64,
+ts_b: i64,
+row_b: i64,
+) -> bool {
+if score_a > score_b {
+return true
+}
+if score_a < score_b {
+return false
+}
+if ts_a > ts_b {
+return true
+}
+if ts_a < ts_b {
+return false
+}
+row_a > row_b
+}
+
+priv fn search_in_db(
+query: str,
+ns: Option<str>,
+limit: i64,
+) -> Vec<hemomnesis.types.DecodedMemory> needs { sql.Db } fails { sql.Error } {
+if limit <= 0 {
+return []
+}
+let parsed = hemomnesis.codec.parse_query_tokens(query)
+if parsed.len() == 0 {
+return []
+}
+
+ensure_index_ready()?
+
+let (doc_count, total_tokens) = read_corpus_stats_in_db()?
+if doc_count <= 0 {
+return []
+}
+let avg_doc_len = total_tokens.to_f64() / doc_count.to_f64()
+
+let terms = resolve_query_terms_in_db(parsed)?
+if terms.len() == 0 {
+return []
+}
+
+// Collect unique candidate codes across all query terms.
+let all_codes: Vec<str> = []
+let seen_codes: Map<str, bool> = Map.new()
+for term in terms {
+for cand in term.candidates {
+if !(seen_codes.get_cloned(cand.code.clone()) is .Some(_)) {
+seen_codes.insert(cand.code.clone(), true)
+all_codes.push(cand.code.clone())
+}
+}
+}
+if all_codes.len() == 0 {
+return []
+}
+
+let has_c = has_content_column()?
+let has_d = has_deleted_column()?
+let term_dfs = fetch_term_dfs(all_codes.clone())?
+let posting_rows = fetch_posting_candidates(all_codes, ns, has_d)?
+if posting_rows.len() == 0 {
+return []
+}
+
+// Group postings by candidate memory_id.
+let cand_docs: Vec<CandidateDoc> = []
+let cand_idx_by_id: Map<str, u64> = Map.new()
+for row in posting_rows {
+match cand_idx_by_id.get_cloned(row.memory_id.clone()) {
+.Some(idx) => {
+let doc = cand_docs[idx].clone()
+doc.tfs.insert(row.code.clone(), row.tf)
+cand_docs[idx] = doc
+}
+.None => {
+let tfs: Map<str, i64> = Map.new()
+tfs.insert(row.code.clone(), row.tf)
+let idx = cand_docs.len()
+cand_idx_by_id.insert(row.memory_id.clone(), idx)
+cand_docs.push(CandidateDoc {
+memory_id: row.memory_id.clone(),
+doc_len: row.doc_len,
+updated_at: row.updated_at,
+row_id: row.row_id,
+tfs,
+})
+}
+}
+}
+
+// Compute BM25 + match-weight score for every candidate memory.
+let scores: Vec<f64> = []
+for doc in cand_docs {
+let s = hemomnesis.codec.bm25_score(
+terms,
+doc.tfs,
+doc.doc_len,
+doc_count,
+avg_doc_len,
+term_dfs,
+)
+scores.push(s)
+}
+
+// Select top `limit` winners ordered by (score DESC, updated_at DESC, row_id DESC).
+let used: Vec<bool> = []
+let u: u64 = 0u64
+while u < cand_docs.len() {
+used.push(false)
+u = u + 1u64
+}
+let winner_ids: Vec<str> = []
+let winner_scores: Vec<f64> = []
+while winner_ids.len().to_i64() < limit && winner_ids.len() < cand_docs.len() {
+let found = false
+let best_idx: u64 = 0u64
+let idx: u64 = 0u64
+while idx < cand_docs.len() {
+if !used[idx] && scores[idx] > 0.0 {
+if !found || candidate_beats(
+scores[idx],
+cand_docs[idx].updated_at,
+cand_docs[idx].row_id,
+scores[best_idx],
+cand_docs[best_idx].updated_at,
+cand_docs[best_idx].row_id,
+) {
+found = true
+best_idx = idx
+}
+}
+idx = idx + 1u64
+}
+if !found {
+break
+}
+used[best_idx] = true
+winner_ids.push(cand_docs[best_idx].memory_id.clone())
+winner_scores.push(scores[best_idx])
+}
+
+if winner_ids.len() == 0 {
+return []
+}
+
+// Fetch full memory records ONLY for the top `limit` winners.
+let rec_map = select_memories_by_ids(winner_ids.clone(), has_c, has_d)?
+
+// Targeted vocab code lookup ONLY for winning legacy rows lacking faithful content.
+let decode_codes: Vec<str> = []
+let seen_dec: Map<str, bool> = Map.new()
+for wid in winner_ids {
+if rec_map.get_cloned(wid.clone()) is .Some(m) {
+let needs_decode = match m.content.clone() {
+.Some(c) => c.len() == 0
+.None => true
+}
+if needs_decode {
+for tok in m.encoded.split_whitespace() {
+if !hemomnesis.classifier.is_vault_placeholder(tok) && !(seen_dec.get_cloned(tok.clone()) is .Some(_)) {
+seen_dec.insert(tok.clone(), true)
+decode_codes.push(tok.clone())
+}
+}
+}
+}
+}
+let decode_vocab = hemomnesis.types.VocabIndex.empty()
+if decode_codes.len() > 0 {
+let code_map = lookup_vocab_by_codes(decode_codes)?
+for c in code_map.keys() {
+if code_map.get_cloned(c.clone()) is .Some(w) {
+decode_vocab.code_to_word.insert(c.clone(), w)
+}
+}
+}
+
+let results: Vec<hemomnesis.types.DecodedMemory> = []
+let w: u64 = 0u64
+while w < winner_ids.len() {
+if rec_map.get_cloned(winner_ids[w].clone()) is .Some(m) {
+results.push(hemomnesis.types.DecodedMemory {
+id: m.id.clone(),
+r#namespace: m.r#namespace.clone(),
+tags: m.tags.clone(),
+text: resolve_text(m.content.clone(), m.encoded.clone(), decode_vocab.clone()),
+encoded: m.encoded.clone(),
+raw_bytes: m.raw_bytes,
+encoded_bytes: m.encoded_bytes,
+vocab_epoch: m.vocab_epoch,
+updated_at: m.updated_at,
+score: winner_scores[w],
+})
+}
+w = w + 1u64
+}
+results
 }
 
 priv fn has_column(col_name: str) -> bool needs { sql.Db } fails { sql.Error } {
@@ -290,6 +928,7 @@ ensure_deleted_column()?
 let tx_id = sql.Db.begin(sql.TxMode.Immediate)?
 try {
 let deleted = provide { sql.InTx(tx_id) } {
+ensure_index_in_tx()?
 let rows = sql"SELECT id, updated_at, deleted FROM memories WHERE id = $id LIMIT 1"
 .query_as<MemoryStateRow>()?
 if rows.len() == 0 || rows[0].deleted != 0 {
@@ -298,6 +937,7 @@ false
 let existing_ts = rows[0].updated_at
 let tombstone_ts = if now_ts >= existing_ts { now_ts } else { existing_ts }
 let _ = sql"UPDATE memories SET deleted = 1, tags = '', encoded = '', content = '', raw_bytes = 0, encoded_bytes = 0, updated_at = $tombstone_ts, synced = 0 WHERE id = $id AND deleted = 0".exec()?
+index_remove_memory_in_tx(id.clone())?
 true
 }
 }
@@ -321,6 +961,7 @@ sql.sqlite.Sqlite.pragma_exec("busy_timeout = 5000")?
 sql.exec_script(MEMORY_SCHEMA)?
 ensure_content_column()?
 ensure_deleted_column()?
+ensure_index_ready()?
 } } catch { e => fail map_sql_err(e) }
 }
 
@@ -354,6 +995,7 @@ ensure_deleted_column()?
 let tx_id = sql.Db.begin(sql.TxMode.Immediate)?
 try {
 let decoded = provide { sql.InTx(tx_id) } {
+ensure_index_in_tx()?
 let entries = sql"SELECT code, word, seq, is_canonical FROM vocab ORDER BY seq ASC"
 .query_as<hemomnesis.types.VocabEntry>()?
 let vocab = hemomnesis.types.VocabIndex.from_entries(entries)
@@ -385,6 +1027,7 @@ let _ = sql"UPDATE memories SET namespace = $ns, tags = $mem_tags, encoded = $en
 } else {
 let _ = sql"INSERT INTO memories(id, namespace, tags, encoded, content, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced, deleted) VALUES($mem_id, $ns, $mem_tags, $encoded, $mem_content, $raw_bytes, $enc_b, 0, $ts, 0, 0)".exec()?
 }
+index_upsert_memory_in_tx(mem_id, encoded)?
 
 hemomnesis.types.DecodedMemory {
 id: id.clone(),
@@ -418,6 +1061,7 @@ ensure_deleted_column()?
 let tx_id = sql.Db.begin(sql.TxMode.Immediate)?
 try {
 let decision = provide { sql.InTx(tx_id) } {
+ensure_index_in_tx()?
 let existing = select_record_by_id(delta.id.clone(), true)?
 let local_delta: Option<hemomnesis.types.MemoryDelta> = match existing.clone() {
 .None => .None
@@ -489,12 +1133,14 @@ let raw_b = content.len().to_i64()
 let enc_b = encoded.len().to_i64()
 let ts = delta.updated_at
 let _ = sql"INSERT INTO memories(id, namespace, tags, encoded, content, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced, deleted) VALUES($id, $ns, $tags, $encoded, $content, $raw_b, $enc_b, 0, $ts, 1, 0) ON CONFLICT(id) DO UPDATE SET namespace = excluded.namespace, tags = excluded.tags, encoded = excluded.encoded, content = excluded.content, raw_bytes = excluded.raw_bytes, encoded_bytes = excluded.encoded_bytes, vocab_epoch = 0, updated_at = excluded.updated_at, synced = 1, deleted = 0".exec()?
+index_upsert_memory_in_tx(id, encoded)?
 }
 hemomnesis.types.DeltaDecision.ApplyTombstone => {
 let id = delta.id.clone()
 let ns = delta.r#namespace.clone()
 let ts = delta.updated_at
 let _ = sql"INSERT INTO memories(id, namespace, tags, encoded, content, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced, deleted) VALUES($id, $ns, '', '', '', 0, 0, 0, $ts, 1, 1) ON CONFLICT(id) DO UPDATE SET namespace = CASE WHEN excluded.namespace != '' THEN excluded.namespace ELSE memories.namespace END, tags = '', encoded = '', content = '', raw_bytes = 0, encoded_bytes = 0, vocab_epoch = 0, updated_at = excluded.updated_at, synced = 1, deleted = 1".exec()?
+index_remove_memory_in_tx(id)?
 }
 }
 dec
@@ -566,6 +1212,12 @@ delete_in_db(id, now_ts)?
 fn delete_memory_at(id: str, now_ts: i64) -> bool fails { hemomnesis.types.HemomnesisError } {
 try { provide { sql.sqlite.Open(path.clone(), sqlite_open_options()) } {
 delete_in_db(id, now_ts)?
+} } catch { e => fail map_sql_err(e) }
+}
+
+fn search_memories(query: str, ns: Option<str>, limit: i64) -> Vec<hemomnesis.types.DecodedMemory> fails { hemomnesis.types.HemomnesisError } {
+try { provide { sql.sqlite.Open(path.clone(), sqlite_open_options()) } {
+search_in_db(query, ns, limit)?
 } } catch { e => fail map_sql_err(e) }
 }
 
@@ -705,77 +1357,18 @@ now_ts,
 )?
 }
 
-/// Searches memories by converting query keywords directly into Base62
-/// codes and scoring each memory by summed best weight per distinct query
-/// term: exact keywords weigh 1.0, unknown keywords expand fuzzy over the
-/// vocabulary at lower weight (codec.query_terms). There is no candidate
-/// cap: every memory (in the namespace, if given) is scored. Results are
-/// ranked by score descending, ties broken by recency (updated_at desc,
-/// then insertion order); score 0 is excluded and `limit` cuts only after
-/// ranking. A query whose terms are all stopwords or have no exact/fuzzy
-/// candidate returns empty.
+/// Searches live memories using the inverted postings index and BM25 ranking
+/// (k1=1.2, b=0.75, non-negative IDF) multiplied by per-term match weights:
+/// exact keywords weigh 1.0, morphological variants 0.7, and unknown fuzzy
+/// expansions 0.5/0.4/0.3 (codec.query_terms / codec.bm25_score).
+/// Only candidate memories matching postings are fetched and scored. Results are
+/// ranked by score descending, ties broken by recency (updated_at desc, then
+/// insertion order); score 0 is excluded and `limit` cuts only after ranking.
+/// A query whose terms are all stopwords or have no exact/fuzzy candidate returns empty.
 pub fn search(
 query: str,
 ns: Option<str>,
 limit: i64,
 ) -> Vec<hemomnesis.types.DecodedMemory> needs { MemoryStore } fails { hemomnesis.types.HemomnesisError } {
-let vocab = MemoryStore.load_vocab()?
-let terms = hemomnesis.codec.query_terms(query, vocab.clone())
-if terms.len() == 0 || limit <= 0 {
-return []
-}
-
-// No silent cap: list_memories with an unbounded limit returns every live
-// candidate, already ordered most-recent-first for the tie-break below.
-let candidates = MemoryStore.list_memories(ns, 9223372036854775807)?
-
-// Score first, decode later: only the `limit` winners pay decode cost.
-let scored: Vec<hemomnesis.types.MemoryRecord> = []
-let scores: Vec<f64> = []
-for m in candidates {
-let score = hemomnesis.codec.weighted_match_score(m.encoded.clone(), terms.clone())
-if score > 0.0 {
-scored.push(m.clone())
-scores.push(score)
-}
-}
-
-// Repeatedly take the best remaining score. Candidates arrive
-// recency-ordered and a strict > keeps the earliest on ties, so equal
-// scores stay most-recent-first without a sort.
-let results: Vec<hemomnesis.types.DecodedMemory> = []
-let used: Vec<bool> = []
-let u: u64 = 0
-while u < scored.len() {
-used.push(false)
-u = u + 1
-}
-while results.len().to_i64() < limit && results.len() < scored.len() {
-let best_idx: u64 = 0
-let best_score: f64 = -1.0
-let idx: u64 = 0
-while idx < scored.len() {
-if !used[idx] && scores[idx] > best_score {
-best_score = scores[idx]
-best_idx = idx
-}
-idx = idx + 1
-}
-used[best_idx] = true
-let m = scored[best_idx].clone()
-results.push(hemomnesis.types.DecodedMemory {
-id: m.id.clone(),
-r#namespace: m.r#namespace.clone(),
-tags: m.tags.clone(),
-text: resolve_text(m.content.clone(), m.encoded.clone(), vocab.clone()),
-encoded: m.encoded.clone(),
-raw_bytes: m.raw_bytes,
-encoded_bytes: m.encoded_bytes,
-vocab_epoch: m.vocab_epoch,
-updated_at: m.updated_at,
-score: best_score,
-})
-}
-
-results
+MemoryStore.search_memories(query, ns, limit)?
 }

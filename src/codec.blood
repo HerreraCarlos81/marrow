@@ -485,43 +485,25 @@ out.push("${stem}y")
 out
 }
 
-/// Builds the candidate list for a known query term: exact code at weight 1.0,
-/// plus any plausible singular/plural variant already present in vocab at
-/// weight 0.7 (below exact 1.0, above unknown fuzzy 0.5/0.4/0.3).
-priv fn known_term_candidates(
-word: str,
-exact_code: str,
-vocab: hemomnesis.types.VocabIndex,
-) -> Vec<WeightedCode> {
-let candidates: Vec<WeightedCode> = [WeightedCode { code: exact_code.clone(), weight: 1.0 }]
-for variant in morphological_variants(word.clone()) {
-if variant == word || hemomnesis.stopwords.is_stopword(variant.clone()) {
-continue
-}
-if vocab.word_to_code.get_cloned(variant) is .Some(var_code) {
-let dup = false
-for existing in candidates {
-if existing.code == var_code {
-dup = true
-break
-}
-}
-if !dup {
-candidates.push(WeightedCode { code: var_code, weight: MORPH_WEIGHT })
-}
-}
-}
-candidates
-}
-
 /// Normalizes a search query into distinct weighted terms. Known words match
 /// exactly (weight 1.0) and add only plausible PT/EN singular/plural variants
 /// already present in the vocabulary at weight 0.7 (never fuzzy); unknown words
 /// expand fuzzy over the vocabulary at 0.5/0.4/0.3 (fuzzy-always, no
 /// result-count threshold). Stopwords are dropped, repeated terms count once,
 /// and a term with no exact or fuzzy candidate contributes nothing and is omitted.
-pub fn query_terms(query: str, vocab: hemomnesis.types.VocabIndex) -> Vec<QueryTerm> {
-let terms: Vec<QueryTerm> = []
+///
+/// Parsed query token before vocabulary lookup (vault placeholders stay verbatim;
+/// regular words are accent-folded, lowercased, stopword-filtered, and deduplicated).
+@derive(Eq, Show)
+pub enum ParsedQueryToken {
+VaultPlaceholder { token: str },
+Word { word: str },
+}
+
+/// Parses a search query into distinct normalized tokens (vault placeholders or
+/// non-stopword normalized words) preserving first-occurrence order.
+pub fn parse_query_tokens(query: str) -> Vec<ParsedQueryToken> {
+let out: Vec<ParsedQueryToken> = []
 let seen: Vec<str> = []
 for tok in query.split_whitespace() {
 if hemomnesis.classifier.is_vault_placeholder(tok) {
@@ -534,7 +516,7 @@ break
 }
 if !dup {
 seen.push(tok.clone())
-terms.push(QueryTerm { candidates: [WeightedCode { code: tok.clone(), weight: 1.0 }] })
+out.push(ParsedQueryToken.VaultPlaceholder { token: tok.clone() })
 }
 continue
 }
@@ -553,16 +535,184 @@ if dup {
 continue
 }
 seen.push(word.clone())
-if vocab.word_to_code.get_cloned(word.clone()) is .Some(code) {
-terms.push(QueryTerm { candidates: known_term_candidates(word, code, vocab.clone()) })
-} else {
-let candidates = fuzzy_candidates(word, vocab.clone())
+out.push(ParsedQueryToken.Word { word })
+}
+out
+}
+
+/// Returns filtered PT/EN morphological variants for a known normalized word
+/// (excluding the word itself and stopwords). Used both by `query_terms` and
+/// by targeted SQL vocabulary lookup in `store.search`.
+pub fn morph_variants(word: str) -> Vec<str> {
+let out: Vec<str> = []
+for variant in morphological_variants(word.clone()) {
+if variant == word || hemomnesis.stopwords.is_stopword(variant.clone()) {
+continue
+}
+let dup = false
+for existing in out {
+if existing == variant {
+dup = true
+break
+}
+}
+if !dup {
+out.push(variant.clone())
+}
+}
+out
+}
+
+/// Whether an unknown normalized query word is eligible for fuzzy expansion
+/// (non-numeric and at least 3 bytes).
+pub fn is_fuzzy_eligible(word: str) -> bool {
+!is_all_digits(word.clone()) && word.len() >= 3
+}
+
+/// Builds a `QueryTerm` for a known word using a targeted `word -> code` map
+/// (which only needs entries for `word` and its `morph_variants`).
+pub fn known_term_from_map(
+word: str,
+exact_code: str,
+word_to_code: Map<str, str>,
+) -> QueryTerm {
+let candidates: Vec<WeightedCode> = [WeightedCode { code: exact_code.clone(), weight: 1.0 }]
+for variant in morph_variants(word.clone()) {
+if word_to_code.get_cloned(variant) is .Some(var_code) {
+let dup = false
+for existing in candidates {
+if existing.code == var_code {
+dup = true
+break
+}
+}
+if !dup {
+candidates.push(WeightedCode { code: var_code, weight: MORPH_WEIGHT })
+}
+}
+}
+QueryTerm { candidates }
+}
+
+/// Builds a fuzzy `QueryTerm` for an unknown word against the full vocabulary.
+pub fn fuzzy_term_from_vocab(
+word: str,
+vocab: hemomnesis.types.VocabIndex,
+) -> Option<QueryTerm> {
+let candidates = fuzzy_candidates(word, vocab)
 if candidates.len() > 0 {
-terms.push(QueryTerm { candidates })
+.Some(QueryTerm { candidates })
+} else {
+.None
+}
+}
+
+pub fn query_terms(query: str, vocab: hemomnesis.types.VocabIndex) -> Vec<QueryTerm> {
+let terms: Vec<QueryTerm> = []
+for parsed in parse_query_tokens(query) {
+match parsed {
+ParsedQueryToken.VaultPlaceholder { token } => {
+terms.push(QueryTerm { candidates: [WeightedCode { code: token.clone(), weight: 1.0 }] })
+}
+ParsedQueryToken.Word { word } => {
+if vocab.word_to_code.get_cloned(word.clone()) is .Some(code) {
+terms.push(known_term_from_map(word.clone(), code, vocab.word_to_code.clone()))
+} else if fuzzy_term_from_vocab(word.clone(), vocab.clone()) is .Some(term) {
+terms.push(term)
+}
 }
 }
 }
 terms
+}
+
+/// Standard Okapi BM25 term-frequency saturation constant.
+pub const BM25_K1: f64 = 1.2
+
+/// Standard Okapi BM25 document-length normalization constant.
+pub const BM25_B: f64 = 0.75
+
+/// Document token length and per-code term frequencies extracted from an encoded memory.
+pub struct EncodedTermStats {
+pub doc_len: i64,
+pub term_freqs: Map<str, i64>,
+}
+
+/// Counts total token length and per-code term frequencies for a space-separated
+/// encoded memory string (including {{v:...}} vault placeholders).
+pub fn encoded_term_stats(encoded: str) -> EncodedTermStats {
+let term_freqs: Map<str, i64> = Map.new()
+let doc_len: i64 = 0
+if encoded.len() == 0 {
+return EncodedTermStats { doc_len: 0, term_freqs }
+}
+for tok in encoded.split_whitespace() {
+doc_len = doc_len + 1
+let prev = term_freqs.get_cloned(tok.clone()) ?? 0
+term_freqs.insert(tok.clone(), prev + 1)
+}
+EncodedTermStats { doc_len, term_freqs }
+}
+
+/// Non-negative Lucene-style BM25 IDF:
+///   ln(1 + (N - df + 0.5) / (df + 0.5))
+/// Strictly positive for all 1 <= df <= N (including small corpora N=1, N=2)
+/// and strictly monotonically decreasing as document frequency `df` increases.
+pub fn bm25_idf(doc_count: i64, df: i64) -> f64 {
+if doc_count <= 0 || df <= 0 {
+return 0.0
+}
+let n = doc_count.to_f64()
+let d = if df > doc_count { n } else { df.to_f64() }
+std.f64.ln(1.0 + (n - d + 0.5) / (d + 0.5))
+}
+
+/// Standard Okapi BM25 TF saturation and length normalization factor (k1=1.2, b=0.75):
+///   tf * (k1 + 1) / (tf + k1 * (1 - b + b * (dl / avgdl)))
+pub fn bm25_tf_norm(tf: i64, doc_len: i64, avg_doc_len: f64) -> f64 {
+if tf <= 0 {
+return 0.0
+}
+let tf_f = tf.to_f64()
+let dl_ratio = if avg_doc_len > 0.0 && doc_len > 0 {
+doc_len.to_f64() / avg_doc_len
+} else {
+1.0
+}
+let denom = tf_f + BM25_K1 * (1.0 - BM25_B + BM25_B * dl_ratio)
+if denom <= 0.0 {
+return 0.0
+}
+(tf_f * (BM25_K1 + 1.0)) / denom
+}
+
+/// BM25 relevance score multiplied by query-term match weights (exact 1.0,
+/// morph 0.7, fuzzy 0.5/0.4/0.3). Per distinct query term, takes the highest-
+/// scoring matching candidate code in the document and sums across terms.
+pub fn bm25_score(
+terms: Vec<QueryTerm>,
+doc_tfs: Map<str, i64>,
+doc_len: i64,
+doc_count: i64,
+avg_doc_len: f64,
+term_dfs: Map<str, i64>,
+) -> f64 {
+let total: f64 = 0.0
+for term in terms {
+let best: f64 = 0.0
+for cand in term.candidates {
+let tf = doc_tfs.get_cloned(cand.code.clone()) ?? 0
+if tf > 0 {
+let df = term_dfs.get_cloned(cand.code.clone()) ?? 1
+let contrib = cand.weight * bm25_idf(doc_count, df) * bm25_tf_norm(tf, doc_len, avg_doc_len)
+if contrib > best {
+best = contrib
+}
+}
+}
+total = total + best
+}
+total
 }
 
 /// Weighted relevance of an encoded memory: per distinct query term, the
@@ -898,4 +1048,32 @@ let t_simple = query_terms("hemomnesis", vocab.clone())
 assert weighted_match_score(res.encoded.clone(), t_simple) == 1.0
 let t_path = query_terms("/home/user/projeto/src/main.blood", vocab)
 assert weighted_match_score(res.encoded, t_path) == 1.0
+}
+
+test "bm25 math: idf, tf saturation, length norm, and match weights" {
+// IDF is strictly positive even for N=1, df=1 and strictly decreases with df.
+assert bm25_idf(1, 1) > 0.0
+assert bm25_idf(10, 1) > bm25_idf(10, 3)
+assert bm25_idf(10, 3) > bm25_idf(10, 10)
+assert bm25_idf(10, 10) > 0.0
+
+// TF norm strictly increases with diminishing returns (saturation).
+let tf1 = bm25_tf_norm(1, 5, 5.0)
+let tf2 = bm25_tf_norm(2, 5, 5.0)
+let tf3 = bm25_tf_norm(3, 5, 5.0)
+assert tf3 > tf2 && tf2 > tf1
+assert (tf3 - tf2) < (tf2 - tf1)
+assert tf2 < 2.0 * tf1
+
+// Shorter doc outranks longer doc for same tf.
+let short_tf = bm25_tf_norm(1, 2, 5.0)
+let long_tf = bm25_tf_norm(1, 8, 5.0)
+assert short_tf > long_tf
+
+// encoded_term_stats counts tokens and per-code tf accurately.
+let stats = encoded_term_stats("0 1 0 {{v:k1}} 0")
+assert stats.doc_len == 5
+assert stats.term_freqs.get_cloned("0") == .Some(3)
+assert stats.term_freqs.get_cloned("1") == .Some(1)
+assert stats.term_freqs.get_cloned("{{v:k1}}") == .Some(1)
 }

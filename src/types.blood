@@ -106,9 +106,9 @@ pub raw_bytes: i64,
 pub encoded_bytes: i64,
 pub vocab_epoch: i64,
 pub updated_at: i64,
-/// Search relevance: summed best weight per distinct query term (exact
-/// match 1.0, fuzzy expansion less; see codec.query_terms). 0 outside
-/// search results (save/list). Higher is a better match.
+/// Search relevance: BM25 (k1=1.2, b=0.75) multiplied by query-term match
+/// weights (exact 1.0, morph 0.7, fuzzy 0.5/0.4/0.3; see codec.bm25_score).
+/// 0 outside search results (save/list). Higher is a better match.
 pub score: f64 = 0.0,
 }
 
@@ -123,9 +123,9 @@ pub r#namespace: str,
 pub tags: str,
 pub text: str,
 pub updated_at: i64,
-/// Search relevance: summed best weight per distinct query term (exact
-/// match 1.0, fuzzy expansion less; see codec.query_terms). 0 outside
-/// search results (save/list). Higher is a better match.
+/// Search relevance: BM25 (k1=1.2, b=0.75) multiplied by query-term match
+/// weights (exact 1.0, morph 0.7, fuzzy 0.5/0.4/0.3; see codec.bm25_score).
+/// 0 outside search results (save/list). Higher is a better match.
 pub score: f64 = 0.0,
 }
 
