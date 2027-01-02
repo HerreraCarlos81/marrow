@@ -121,7 +121,7 @@ Command.List { ns, limit } => {
 let vocab = hemomnesis.store.MemoryStore.load_vocab()?
 let rows = hemomnesis.store.MemoryStore.list_memories(ns, limit)?
 for m in rows {
-let text = hemomnesis.codec.decode(m.encoded.clone(), vocab.clone())
+let text = hemomnesis.store.resolve_text(m.content.clone(), m.encoded.clone(), vocab.clone())
 let flag = if m.synced == 1 { "synced" } else { "local" }
 std.sys.Stdio.write_out("[${m.id}] (${m.r#namespace}, ${flag}) ${text}\n")?
 }

@@ -171,7 +171,7 @@ out.push(hemomnesis.types.McpMemory {
 id: m.id.clone(),
 r#namespace: m.r#namespace.clone(),
 tags: m.tags.clone(),
-text: hemomnesis.codec.decode(m.encoded.clone(), vocab.clone()),
+text: hemomnesis.store.resolve_text(m.content.clone(), m.encoded.clone(), vocab.clone()),
 updated_at: m.updated_at,
 score: 0.0,
 })
@@ -325,7 +325,7 @@ assert saved_id.starts_with("m_")
 assert (arg_str(saved_obj.clone(), "namespace") ?? "") == "proj"
 assert (arg_str(saved_obj.clone(), "tags") ?? "") == "lang,pref"
 let saved_text = arg_str(saved_obj.clone(), "text") ?? ""
-assert saved_text.contains("blood")
+assert saved_text.starts_with("Agent prefers Blood with secret {{v:")
 assert saved_text.contains("{{v:")
 assert !saved_text.contains("sk-proj-SecretToken123456")
 let saved_ts = arg_i64(saved_obj.clone(), "updated_at") ?? 0
@@ -343,7 +343,7 @@ assert (arg_str(hit.clone(), "id") ?? "") == saved_id
 assert (arg_str(hit.clone(), "namespace") ?? "") == "proj"
 assert (arg_str(hit.clone(), "tags") ?? "") == "lang,pref"
 let hit_text = arg_str(hit.clone(), "text") ?? ""
-assert hit_text.contains("blood")
+assert hit_text == saved_text
 assert hit_text.contains("{{v:")
 assert (arg_i64(hit.clone(), "updated_at") ?? 0) == saved_ts
 let hit_score = match hit.get_view("score") {
@@ -363,7 +363,7 @@ assert (arg_str(listed.clone(), "id") ?? "") == saved_id
 assert (arg_str(listed.clone(), "namespace") ?? "") == "proj"
 assert (arg_str(listed.clone(), "tags") ?? "") == "lang,pref"
 let listed_text = arg_str(listed.clone(), "text") ?? ""
-assert listed_text.contains("blood")
+assert listed_text == saved_text
 assert listed_text.contains("{{v:")
 assert (arg_i64(listed.clone(), "updated_at") ?? 0) == saved_ts
 assert listed.get_view("score") is .Some(_)

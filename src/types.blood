@@ -73,12 +73,16 @@ idx
 /// A compact memory stored in memory.db.
 /// encoded holds space-separated Base62 word codes plus vault placeholders ({{v:...}}).
 /// Example: "0 1 2 {{v:k0}} 3 Z 10"
+/// content holds the original sanitized text (accents, stopwords, punctuation, and
+/// word order preserved; secrets replaced by {{v:...}} placeholders), or None for
+/// legacy rows created before faithful content storage.
 @derive(sql.Row, std.Json, Eq, Show)
 pub struct MemoryRecord {
 pub id: str,
 pub r#namespace: str,
 pub tags: str,
 pub encoded: str,
+pub content: Option<str> = .None,
 pub raw_bytes: i64,
 pub encoded_bytes: i64,
 pub vocab_epoch: i64 = 0,

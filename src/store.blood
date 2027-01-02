@@ -58,6 +58,7 @@ id TEXT PRIMARY KEY,
 namespace TEXT NOT NULL,
 tags TEXT NOT NULL,
 encoded TEXT NOT NULL,
+content TEXT,
 raw_bytes INTEGER NOT NULL,
 encoded_bytes INTEGER NOT NULL,
 vocab_epoch INTEGER NOT NULL DEFAULT 0,
@@ -91,6 +92,50 @@ priv struct MetaRow { pub value: str }
 
 @derive(sql.Row)
 priv struct ByteSumRow { pub raw_sum: i64, pub enc_sum: i64 }
+
+@derive(sql.Row)
+priv struct TableInfoRow { pub name: str }
+
+priv fn has_content_column() -> bool needs { sql.Db } fails { sql.Error } {
+let cols = sql"PRAGMA table_info(memories)".query_as<TableInfoRow>()?
+for col in cols {
+if col.name == "content" {
+return true
+}
+}
+false
+}
+
+priv fn ensure_content_column() needs { sql.Db } fails { sql.Error } {
+if has_content_column()? {
+return
+}
+let tx_id = sql.Db.begin(sql.TxMode.Immediate)?
+try {
+provide { sql.InTx(tx_id) } {
+if !has_content_column()? {
+let _ = sql"ALTER TABLE memories ADD COLUMN content TEXT".exec()?
+}
+}
+sql.Db.commit(tx_id)?
+} catch { e => {
+let _ = try { sql.Db.rollback(tx_id)? } catch { _ => () }
+fail e
+} }
+}
+
+/// Returns faithful sanitized content when present and non-empty, falling back
+/// to Base62 vocabulary decoding for legacy rows (NULL or empty content).
+pub fn resolve_text(
+content: Option<str>,
+encoded: str,
+vocab: hemomnesis.types.VocabIndex,
+) -> str {
+match content {
+.Some(c) => if c.len() > 0 { c.clone() } else { hemomnesis.codec.decode(encoded, vocab) }
+.None => hemomnesis.codec.decode(encoded, vocab)
+}
+}
 
 /// Busy timeout (ms) applied to SQLite connections for both memory.db and vault.db.
 /// `sql.sqlite.Open` also enables WAL journal mode (`PRAGMA journal_mode = WAL`),
@@ -132,6 +177,7 @@ try { provide { sql.sqlite.Open(path.clone(), sqlite_open_options()) } {
 sql.sqlite.Sqlite.pragma_exec("journal_mode = WAL")?
 sql.sqlite.Sqlite.pragma_exec("busy_timeout = 5000")?
 sql.exec_script(MEMORY_SCHEMA)?
+ensure_content_column()?
 } } catch { e => fail map_sql_err(e) }
 }
 
@@ -185,15 +231,16 @@ let mem_id = id.clone()
 let ns = r#namespace.clone()
 let mem_tags = tags.clone()
 let encoded = out.encoded.clone()
+let mem_content = sanitized_text.clone()
 let enc_b = out.encoded.len().to_i64()
 let ts = now_ts
-let _ = sql"INSERT INTO memories(id, namespace, tags, encoded, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced) VALUES($mem_id, $ns, $mem_tags, $encoded, $raw_bytes, $enc_b, $epoch, $ts, 0)".exec()?
+let _ = sql"INSERT INTO memories(id, namespace, tags, encoded, content, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced) VALUES($mem_id, $ns, $mem_tags, $encoded, $mem_content, $raw_bytes, $enc_b, $epoch, $ts, 0)".exec()?
 
 hemomnesis.types.DecodedMemory {
 id: id.clone(),
 r#namespace: r#namespace.clone(),
 tags: tags.clone(),
-text: hemomnesis.codec.decode(out.encoded.clone(), vocab),
+text: resolve_text(.Some(sanitized_text.clone()), out.encoded.clone(), vocab),
 encoded: out.encoded.clone(),
 raw_bytes,
 encoded_bytes: enc_b,
@@ -217,11 +264,12 @@ let id = record.id
 let ns = record.r#namespace
 let tags = record.tags
 let encoded = record.encoded
+let content = record.content
 let raw_b = record.raw_bytes
 let enc_b = record.encoded_bytes
 let epoch = record.vocab_epoch
 let ts = record.updated_at
-let _ = sql"INSERT INTO memories(id, namespace, tags, encoded, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced) VALUES($id, $ns, $tags, $encoded, $raw_b, $enc_b, $epoch, $ts, 1) ON CONFLICT(id) DO UPDATE SET namespace=excluded.namespace, tags=excluded.tags, encoded=excluded.encoded, raw_bytes=excluded.raw_bytes, encoded_bytes=excluded.encoded_bytes, vocab_epoch=excluded.vocab_epoch, updated_at=excluded.updated_at, synced=1 WHERE excluded.updated_at >= memories.updated_at".exec()?
+let _ = sql"INSERT INTO memories(id, namespace, tags, encoded, content, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced) VALUES($id, $ns, $tags, $encoded, $content, $raw_b, $enc_b, $epoch, $ts, 1) ON CONFLICT(id) DO UPDATE SET namespace=excluded.namespace, tags=excluded.tags, encoded=excluded.encoded, content=COALESCE(excluded.content, memories.content), raw_bytes=excluded.raw_bytes, encoded_bytes=excluded.encoded_bytes, vocab_epoch=excluded.vocab_epoch, updated_at=excluded.updated_at, synced=1 WHERE excluded.updated_at >= memories.updated_at".exec()?
 } } catch { e => fail map_sql_err(e) }
 }
 
@@ -244,29 +292,48 @@ fail e
 
 fn get_memory(id: str) -> Option<hemomnesis.types.MemoryRecord> fails { hemomnesis.types.HemomnesisError } {
 try { provide { sql.sqlite.Open(path.clone(), sqlite_open_options()) } {
-let rows = sql"SELECT id, namespace, tags, encoded, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced FROM memories WHERE id = $id LIMIT 1"
+let rows = if has_content_column()? {
+sql"SELECT id, namespace, tags, encoded, content, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced FROM memories WHERE id = $id LIMIT 1"
 .query_as<hemomnesis.types.MemoryRecord>()?
+} else {
+sql"SELECT id, namespace, tags, encoded, NULL AS content, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced FROM memories WHERE id = $id LIMIT 1"
+.query_as<hemomnesis.types.MemoryRecord>()?
+}
 if rows.len() == 0 { .None } else { .Some(rows[0].clone()) }
 } } catch { e => fail map_sql_err(e) }
 }
 
 fn list_memories(ns: Option<str>, limit: i64) -> Vec<hemomnesis.types.MemoryRecord> fails { hemomnesis.types.HemomnesisError } {
 try { provide { sql.sqlite.Open(path.clone(), sqlite_open_options()) } {
+let has_col = has_content_column()?
 match ns {
-.Some(ns_filter) =>
-sql"SELECT id, namespace, tags, encoded, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced FROM memories WHERE namespace = $ns_filter ORDER BY updated_at DESC, rowid DESC LIMIT $limit"
+.Some(ns_filter) => if has_col {
+sql"SELECT id, namespace, tags, encoded, content, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced FROM memories WHERE namespace = $ns_filter ORDER BY updated_at DESC, rowid DESC LIMIT $limit"
 .query_as<hemomnesis.types.MemoryRecord>()?
-.None =>
-sql"SELECT id, namespace, tags, encoded, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced FROM memories ORDER BY updated_at DESC, rowid DESC LIMIT $limit"
+} else {
+sql"SELECT id, namespace, tags, encoded, NULL AS content, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced FROM memories WHERE namespace = $ns_filter ORDER BY updated_at DESC, rowid DESC LIMIT $limit"
 .query_as<hemomnesis.types.MemoryRecord>()?
+}
+.None => if has_col {
+sql"SELECT id, namespace, tags, encoded, content, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced FROM memories ORDER BY updated_at DESC, rowid DESC LIMIT $limit"
+.query_as<hemomnesis.types.MemoryRecord>()?
+} else {
+sql"SELECT id, namespace, tags, encoded, NULL AS content, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced FROM memories ORDER BY updated_at DESC, rowid DESC LIMIT $limit"
+.query_as<hemomnesis.types.MemoryRecord>()?
+}
 }
 } } catch { e => fail map_sql_err(e) }
 }
 
 fn list_unsynced_memories() -> Vec<hemomnesis.types.MemoryRecord> fails { hemomnesis.types.HemomnesisError } {
 try { provide { sql.sqlite.Open(path.clone(), sqlite_open_options()) } {
-sql"SELECT id, namespace, tags, encoded, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced FROM memories WHERE synced = 0 ORDER BY updated_at ASC"
+if has_content_column()? {
+sql"SELECT id, namespace, tags, encoded, content, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced FROM memories WHERE synced = 0 ORDER BY updated_at ASC"
 .query_as<hemomnesis.types.MemoryRecord>()?
+} else {
+sql"SELECT id, namespace, tags, encoded, NULL AS content, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced FROM memories WHERE synced = 0 ORDER BY updated_at ASC"
+.query_as<hemomnesis.types.MemoryRecord>()?
+}
 } } catch { e => fail map_sql_err(e) }
 }
 
@@ -339,8 +406,13 @@ let _ = sql"INSERT INTO vocab(code, word, seq, is_canonical) VALUES($code, $word
 }
 
 // 2. Rewrite every local memory whose payload changes under remap.
-let all_memories = sql"SELECT id, namespace, tags, encoded, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced FROM memories"
+let all_memories = if has_content_column()? {
+sql"SELECT id, namespace, tags, encoded, content, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced FROM memories"
 .query_as<hemomnesis.types.MemoryRecord>()?
+} else {
+sql"SELECT id, namespace, tags, encoded, NULL AS content, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced FROM memories"
+.query_as<hemomnesis.types.MemoryRecord>()?
+}
 let rewritten: i64 = 0
 for m in all_memories {
 let updated_encoded = hemomnesis.codec.reencode(m.encoded.clone(), remap.clone())
@@ -522,7 +594,7 @@ results.push(hemomnesis.types.DecodedMemory {
 id: m.id.clone(),
 r#namespace: m.r#namespace.clone(),
 tags: m.tags.clone(),
-text: hemomnesis.codec.decode(m.encoded.clone(), vocab.clone()),
+text: resolve_text(m.content.clone(), m.encoded.clone(), vocab.clone()),
 encoded: m.encoded.clone(),
 raw_bytes: m.raw_bytes,
 encoded_bytes: m.encoded_bytes,

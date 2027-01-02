@@ -575,3 +575,221 @@ let fuzzy_score = hemomnesis.codec.weighted_match_score(mem_alone.encoded, q_fuz
 assert fuzzy_score == 0.4
 assert exact_score > morph_score && morph_score > fuzzy_score
 }
+
+test "faithful content preserves accents, stopwords, and word order on round-trip" {
+provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+provide {
+hemomnesis.store.MemoryStore.Sqlite("/faithful_roundtrip_memory.db"),
+hemomnesis.store.VaultStore.Sqlite("/faithful_roundtrip_vault.db"),
+} {
+hemomnesis.store.MemoryStore.init()?
+hemomnesis.store.VaultStore.init()?
+
+let original = "A memória afetiva do usuário preserva a ação, o coração e a ordem exata das palavras."
+let id = hemomnesis.store.generate_memory_id(1000)
+let saved = hemomnesis.store.save(original.clone(), "default", "pt,faithful", true, id.clone(), 1000)?
+
+// Save returns faithful text with accents, stopwords, punctuation, and word order intact.
+assert saved.text == original
+assert hemomnesis.types.McpMemory.from_decoded(saved.clone()).text == original
+
+// Encoded payload and vocab still fold accents and strip stopwords for search.
+let vocab = hemomnesis.store.MemoryStore.load_vocab()?
+let rec = hemomnesis.store.MemoryStore.get_memory(id.clone())?
+assert rec is .Some(_)
+if rec is .Some(m) {
+assert m.content == .Some(original.clone())
+let decoded_only = hemomnesis.codec.decode(m.encoded.clone(), vocab.clone())
+assert decoded_only.contains("memoria afetiva")
+assert !decoded_only.contains("memória")
+assert hemomnesis.store.resolve_text(m.content, m.encoded, vocab.clone()) == original
+}
+
+// Unaccented search still matches via Base62 codes and outputs the faithful text.
+let hits = hemomnesis.store.search("memoria coracao", .Some("default"), 10)?
+assert hits.len() == 1
+assert hits[0].id == id
+assert hits[0].text == original
+assert hemomnesis.types.McpMemory.from_decoded(hits[0].clone()).text == original
+}
+}
+}
+
+test "faithful content excludes secrets while keeping vault placeholders" {
+provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+provide {
+hemomnesis.store.MemoryStore.Sqlite("/faithful_secret_memory.db"),
+hemomnesis.store.VaultStore.Sqlite("/faithful_secret_vault.db"),
+} {
+hemomnesis.store.MemoryStore.init()?
+hemomnesis.store.VaultStore.init()?
+
+let api_key = "sk-proj-FaithfulSecret987654"
+let email = "maria@example.org"
+let passwd = "MinhaSenha99"
+let input = "A configuração da usuária ${email} usa a chave ${api_key} e senha: ${passwd} na produção"
+let id = hemomnesis.store.generate_memory_id(2000)
+let saved = hemomnesis.store.save(input, "sec", "", true, id.clone(), 2000)?
+
+assert hemomnesis.store.VaultStore.count()? == 3
+
+// Faithful prose and placeholders are preserved; secrets are absent everywhere in memory.db.
+assert saved.text.contains("A configuração da usuária {{v:")
+assert saved.text.contains("usa a chave {{v:")
+assert saved.text.contains("e senha: {{v:")
+assert saved.text.contains("na produção")
+
+let rec = hemomnesis.store.MemoryStore.get_memory(id.clone())?
+assert rec is .Some(_)
+let stored_content = match rec.clone() {
+.Some(m) => match m.content {
+.Some(c) => c.clone()
+.None => ""
+}
+.None => ""
+}
+let stored_encoded = match rec {
+.Some(m) => m.encoded.clone()
+.None => ""
+}
+assert stored_content == saved.text
+assert stored_content.contains("{{v:")
+
+let hits = hemomnesis.store.search("configuracao producao", .Some("sec"), 10)?
+assert hits.len() == 1
+assert hits[0].text == saved.text
+
+let vocab_rows = hemomnesis.store.MemoryStore.list_vocab()?
+for leaked in [api_key, email, passwd, "faithfulsecret987654", "minhasenha99"] {
+assert !saved.text.contains(leaked)
+assert !stored_content.contains(leaked)
+assert !stored_encoded.contains(leaked)
+assert !hits[0].text.contains(leaked)
+for v in vocab_rows {
+assert !v.word.contains(leaked)
+}
+}
+}
+}
+}
+
+test "faithful content falls back to decode for legacy and NULL/empty rows" {
+provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+// Create a legacy memory.db without the `content` column.
+provide { sql.sqlite.Open("/faithful_legacy_memory.db", busy_ms: hemomnesis.store.SQLITE_BUSY_TIMEOUT_MS) } {
+sql.exec_script(r#"
+CREATE TABLE vocab (code TEXT PRIMARY KEY, word TEXT UNIQUE NOT NULL, seq INTEGER UNIQUE NOT NULL, is_canonical INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE memories (id TEXT PRIMARY KEY, namespace TEXT NOT NULL, tags TEXT NOT NULL, encoded TEXT NOT NULL, raw_bytes INTEGER NOT NULL, encoded_bytes INTEGER NOT NULL, vocab_epoch INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL, synced INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+INSERT INTO meta(key, value) VALUES('vocab_epoch', '0');
+INSERT INTO vocab(code, word, seq, is_canonical) VALUES('0', 'memoria', 0, 0);
+INSERT INTO vocab(code, word, seq, is_canonical) VALUES('1', 'antiga', 1, 0);
+INSERT INTO vocab(code, word, seq, is_canonical) VALUES('2', 'vazia', 2, 0);
+INSERT INTO memories(id, namespace, tags, encoded, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced) VALUES('m_legacy_null', 'default', '', '0 1', 14, 3, 0, 100, 0);
+"#)?
+}
+
+provide {
+hemomnesis.store.MemoryStore.Sqlite("/faithful_legacy_memory.db"),
+hemomnesis.store.VaultStore.Sqlite("/faithful_legacy_vault.db"),
+} {
+// Even before init(), reading a legacy DB without the column falls back to decode.
+let pre_hits = hemomnesis.store.search("memoria antiga", .None, 10)?
+assert pre_hits.len() == 1
+assert pre_hits[0].id == "m_legacy_null"
+assert pre_hits[0].text == "memoria antiga"
+
+// Run migration via init().
+hemomnesis.store.MemoryStore.init()?
+hemomnesis.store.VaultStore.init()?
+
+// Legacy row now has NULL content and still reads via decode.
+let legacy_rec = hemomnesis.store.MemoryStore.get_memory("m_legacy_null")?
+assert legacy_rec is .Some(_)
+if legacy_rec is .Some(m) {
+assert m.content is .None
+}
+let post_hits = hemomnesis.store.search("antiga", .None, 10)?
+assert post_hits.len() == 1
+assert post_hits[0].id == "m_legacy_null"
+assert post_hits[0].text == "memoria antiga"
+}
+
+// Insert a row with empty string content ('') to verify empty fallback as well.
+provide { sql.sqlite.Open("/faithful_legacy_memory.db", busy_ms: hemomnesis.store.SQLITE_BUSY_TIMEOUT_MS) } {
+sql.exec_script("INSERT INTO memories(id, namespace, tags, encoded, content, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced) VALUES('m_empty_content', 'default', '', '0 2', '', 13, 3, 0, 150, 0);")?
+}
+
+provide {
+hemomnesis.store.MemoryStore.Sqlite("/faithful_legacy_memory.db"),
+hemomnesis.store.VaultStore.Sqlite("/faithful_legacy_vault.db"),
+} {
+let empty_hits = hemomnesis.store.search("vazia", .None, 10)?
+assert empty_hits.len() == 1
+assert empty_hits[0].id == "m_empty_content"
+assert empty_hits[0].text == "memoria vazia"
+
+// New row saved after migration stores and returns faithful content.
+let fresh_text = "A nova memória com acentuação!"
+let fresh_id = hemomnesis.store.generate_memory_id(200)
+let saved = hemomnesis.store.save(fresh_text.clone(), "default", "", true, fresh_id.clone(), 200)?
+assert saved.text == fresh_text
+let fresh_hits = hemomnesis.store.search("acentuacao", .None, 10)?
+assert fresh_hits.len() == 1
+assert fresh_hits[0].id == fresh_id
+assert fresh_hits[0].text == fresh_text
+}
+}
+}
+
+test "faithful content schema migration is idempotent across repeated init calls" {
+provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+// Legacy DB without content column.
+provide { sql.sqlite.Open("/idem_legacy_memory.db", busy_ms: hemomnesis.store.SQLITE_BUSY_TIMEOUT_MS) } {
+sql.exec_script(r#"
+CREATE TABLE vocab (code TEXT PRIMARY KEY, word TEXT UNIQUE NOT NULL, seq INTEGER UNIQUE NOT NULL, is_canonical INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE memories (id TEXT PRIMARY KEY, namespace TEXT NOT NULL, tags TEXT NOT NULL, encoded TEXT NOT NULL, raw_bytes INTEGER NOT NULL, encoded_bytes INTEGER NOT NULL, vocab_epoch INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL, synced INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+INSERT INTO meta(key, value) VALUES('vocab_epoch', '0');
+INSERT INTO vocab(code, word, seq, is_canonical) VALUES('0', 'legado', 0, 0);
+INSERT INTO memories(id, namespace, tags, encoded, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced) VALUES('m_old', 'default', '', '0', 6, 1, 0, 10, 0);
+"#)?
+}
+
+provide {
+hemomnesis.store.MemoryStore.Sqlite("/idem_legacy_memory.db"),
+hemomnesis.store.VaultStore.Sqlite("/idem_legacy_vault.db"),
+} {
+// Calling init() twice in a row on a legacy DB must succeed without error.
+hemomnesis.store.MemoryStore.init()?
+hemomnesis.store.MemoryStore.init()?
+hemomnesis.store.VaultStore.init()?
+hemomnesis.store.VaultStore.init()?
+
+let text = "A ação idempotente mantém o conteúdo intacto."
+let id = hemomnesis.store.generate_memory_id(50)
+let _ = hemomnesis.store.save(text.clone(), "default", "", true, id.clone(), 50)?
+
+// Calling init() a third time preserves existing faithful and legacy rows.
+hemomnesis.store.MemoryStore.init()?
+
+let old_hits = hemomnesis.store.search("legado", .None, 10)?
+assert old_hits.len() == 1
+assert old_hits[0].text == "legado"
+
+let new_hits = hemomnesis.store.search("idempotente conteudo", .None, 10)?
+assert new_hits.len() == 1
+assert new_hits[0].id == id
+assert new_hits[0].text == text
+}
+
+// Fresh DB initialized twice must also succeed cleanly.
+provide {
+hemomnesis.store.MemoryStore.Sqlite("/idem_fresh_memory.db"),
+hemomnesis.store.VaultStore.Sqlite("/idem_fresh_vault.db"),
+} {
+hemomnesis.store.MemoryStore.init()?
+hemomnesis.store.MemoryStore.init()?
+}
+}
+}
