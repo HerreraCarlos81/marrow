@@ -52,11 +52,8 @@ VaultReveal {
 ref_id: str,
 },
 
-/// Sync with Firebase Firestore and reformulate all local memories to the canonical Base62 table.
-Sync {
-@cli.Command(help: "Also sync vault.db entries (OFF by default; read SECURITY notice first!)")
-sync_vault: bool = false,
-},
+/// Sync memories with Firebase Firestore as paginated deltas (vocabulary and vault stay strictly local).
+Sync,
 }
 
 priv fn load_config() -> hemomnesis.types.Config needs { std.sys.Env } {
@@ -138,11 +135,10 @@ Command.Stats => {
 let vc = hemomnesis.store.VaultStore.count()?
 let s = hemomnesis.store.MemoryStore.get_stats(vc)?
 std.sys.Stdio.write_out("Hemomnesis Stats\n")?
-std.sys.Stdio.write_out("  memories          : ${s.memory_count} (${s.unsynced_count} unsynced)\n")?
-std.sys.Stdio.write_out("  vocabulary        : ${s.vocab_size} words (${s.uncanonical_vocab_count} pending canonical sync)\n")?
-std.sys.Stdio.write_out("  vault entries     : ${s.vault_count}\n")?
+std.sys.Stdio.write_out("  memories          : ${s.memory_count} (${s.unsynced_count} unsynced, ${s.tombstone_count} tombstones)\n")?
+std.sys.Stdio.write_out("  vocabulary        : ${s.vocab_size} words (local)\n")?
+std.sys.Stdio.write_out("  vault entries     : ${s.vault_count} (local only)\n")?
 std.sys.Stdio.write_out("  bytes (raw -> enc): ${s.total_raw_bytes} -> ${s.total_encoded_bytes} (${s.saved_percent}% saved)\n")?
-std.sys.Stdio.write_out("  vocab epoch       : ${s.vocab_epoch}\n")?
 }
 Command.VaultReveal { ref_id } => {
 let clean1 = ref_id.strip_prefix("{{v:") ?? ref_id.clone()
@@ -157,17 +153,14 @@ return 1
 }
 }
 }
-Command.Sync { sync_vault } => {
-let report = hemomnesis.sync.reconcile_and_sync(sync_vault)?
-std.sys.Stdio.write_out("Firebase Sync Complete (epoch ${report.new_vocab_epoch})\n")?
-std.sys.Stdio.write_out("  remote vocab pulled      : ${report.remote_vocab_pulled}\n")?
-std.sys.Stdio.write_out("  new words allocated      : ${report.new_words_allocated}\n")?
-std.sys.Stdio.write_out("  local codes remapped     : ${report.local_codes_remapped}\n")?
-std.sys.Stdio.write_out("  local memories re-encoded: ${report.local_memories_reencoded}\n")?
-std.sys.Stdio.write_out("  memories pushed / pulled : ${report.memories_pushed} / ${report.memories_pulled}\n")?
-if sync_vault {
-std.sys.Stdio.write_out("  vault entries synced     : ${report.vault_entries_synced}\n")?
-}
+Command.Sync => {
+let report = hemomnesis.sync.sync_memories()?
+std.sys.Stdio.write_out("Firebase Sync Complete\n")?
+std.sys.Stdio.write_out("  pages / deltas pulled  : ${report.pages_pulled} / ${report.deltas_pulled}\n")?
+std.sys.Stdio.write_out("  created / updated      : ${report.memories_created} / ${report.memories_updated}\n")?
+std.sys.Stdio.write_out("  tombstones applied     : ${report.tombstones_applied}\n")?
+std.sys.Stdio.write_out("  deltas ignored         : ${report.deltas_ignored}\n")?
+std.sys.Stdio.write_out("  pushed (live / deletes): ${report.memories_pushed} / ${report.tombstones_pushed}\n")?
 }
 }
 0

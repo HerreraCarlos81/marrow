@@ -13,7 +13,7 @@ namespace hemomnesis.mcp
 ///   - memory_delete : delete a memory by ID.
 ///   - memory_stats  : inspect compression ratio, vocabulary size, and sync state.
 ///   - vault_reveal  : explicitly reveal a {{v:<id>}} secret (blockable by harness!).
-///   - memory_sync   : converge with Firebase and re-encode local memories canonically.
+///   - memory_sync   : sync memory deltas with Firestore (vocab & vault stay strictly local).
 const PROTOCOL_VERSION: str = "2024-11-05"
 const SERVER_NAME: str = "hemomnesis"
 const SERVER_VERSION: str = "0.1.0"
@@ -199,8 +199,10 @@ match hemomnesis.store.VaultStore.get_entry(clean.clone())? {
 }
 }
 "memory_sync" => {
-let sync_vault = arg_bool(args.clone(), "sync_vault") ?? false
-let report = hemomnesis.sync.reconcile_and_sync(sync_vault)?
+if arg_bool(args.clone(), "sync_vault") ?? false {
+return tool_text_error("Vault sync is not supported: vault.db is strictly local and never synced.")
+}
+let report = hemomnesis.sync.sync_memories()?
 tool_text_ok(std.json.encode(report))
 }
 _ => tool_text_error("Unknown tool: ${name}")
@@ -257,7 +259,7 @@ out.into_str_lossy()
 }
 
 priv fn tools_manifest_json() -> str {
-r#"{"tools":[{"name":"memory_save","description":"Compress and store a memory. Sensitive/non-convertible items (emails, API keys, URLs, UUIDs, secrets) are automatically isolated in a separate vault DB. Filler stopwords (EN/PT articles, pronouns, auxiliaries) are stripped by default; negation, polarity, direction and time words (not/não, no, sem/without, com/with, on/off, before/after, to/from...) are always kept. Words are encoded as Base62 codes.","inputSchema":{"type":"object","properties":{"content":{"type":"string"},"namespace":{"type":"string","default":"default"},"tags":{"type":"string","default":""},"strip_stopwords":{"type":"boolean","default":true}},"required":["content"]}},{"name":"memory_search","description":"Search memories by keyword, ranked by weighted match score (exact keyword 1.0; unknown keywords expand fuzzy over the vocabulary at lower weight, so typos, prefixes and plurals still match), most recent first on ties. Accents are ignored (memoria matches memória). Vault references remain redacted as {{v:<id>}}.","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"namespace":{"type":"string"},"limit":{"type":"integer","default":10}},"required":["query"]}},{"name":"memory_list","description":"List recent memories (redacted).","inputSchema":{"type":"object","properties":{"namespace":{"type":"string"},"limit":{"type":"integer","default":20}}}},{"name":"memory_delete","description":"Delete a memory by ID.","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}},{"name":"memory_stats","description":"Return storage, compression ratio, vocabulary size, and Firebase sync epoch stats.","inputSchema":{"type":"object","properties":{}}},{"name":"vault_reveal","description":"Reveal the original value of a {{v:<id>}} placeholder stored in the separate vault DB. May be restricted by your harness.","inputSchema":{"type":"object","properties":{"ref_id":{"type":"string"}},"required":["ref_id"]}},{"name":"memory_sync","description":"Synchronize with Firebase Firestore and reformulate (re-encode) all local memories to match the user's canonical Base62 dictionary.","inputSchema":{"type":"object","properties":{"sync_vault":{"type":"boolean","default":false}}}}]}"#
+r#"{"tools":[{"name":"memory_save","description":"Compress and store a memory. Sensitive/non-convertible items (emails, API keys, URLs, UUIDs, secrets) are automatically isolated in a separate vault DB. Filler stopwords (EN/PT articles, pronouns, auxiliaries) are stripped by default; negation, polarity, direction and time words (not/não, no, sem/without, com/with, on/off, before/after, to/from...) are always kept. Words are encoded as Base62 codes.","inputSchema":{"type":"object","properties":{"content":{"type":"string"},"namespace":{"type":"string","default":"default"},"tags":{"type":"string","default":""},"strip_stopwords":{"type":"boolean","default":true}},"required":["content"]}},{"name":"memory_search","description":"Search memories by keyword, ranked by weighted match score (exact keyword 1.0; unknown keywords expand fuzzy over the vocabulary at lower weight, so typos, prefixes and plurals still match), most recent first on ties. Accents are ignored (memoria matches memória). Vault references remain redacted as {{v:<id>}}.","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"namespace":{"type":"string"},"limit":{"type":"integer","default":10}},"required":["query"]}},{"name":"memory_list","description":"List recent memories (redacted).","inputSchema":{"type":"object","properties":{"namespace":{"type":"string"},"limit":{"type":"integer","default":20}}}},{"name":"memory_delete","description":"Delete a memory by ID.","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}},{"name":"memory_stats","description":"Return storage, compression ratio, local vocabulary size, and sync state stats.","inputSchema":{"type":"object","properties":{}}},{"name":"vault_reveal","description":"Reveal the original value of a {{v:<id>}} placeholder stored in the separate vault DB. May be restricted by your harness.","inputSchema":{"type":"object","properties":{"ref_id":{"type":"string"}},"required":["ref_id"]}},{"name":"memory_sync","description":"Synchronize memories with Firebase Firestore as paginated deltas (id, namespace, tags, faithful content, updated_at, deleted tombstone). Base62 vocabulary and vault.db stay strictly local and are never synced.","inputSchema":{"type":"object","properties":{}}}]}"#
 }
 
 test "escape_str emits two-char escapes for control characters" {
@@ -375,6 +377,12 @@ let del_obj = std.json.Value.parse(del_payload.clone())?
 assert_no_internal_mcp_fields(del_obj.clone(), del_payload.clone())
 assert (arg_str(del_obj.clone(), "id") ?? "") == saved_id
 assert (arg_bool(del_obj.clone(), "deleted") ?? false) == true
+
+// 5. memory_sync refuses sync_vault: true (vault.db is strictly local)
+let vault_sync_req = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_sync\",\"arguments\":{\"sync_vault\":true}}}"
+let vault_sync_raw = handle_message(vault_sync_req) ?? ""
+assert vault_sync_raw.contains("\"isError\":true")
+assert vault_sync_raw.contains("Vault sync is not supported")
 }
 }
 }
