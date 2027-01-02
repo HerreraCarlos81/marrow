@@ -1,4 +1,4 @@
-namespace marrow.mcp
+namespace hemomnesis.mcp
 
 /// Lightweight Model Context Protocol (MCP) server over newline-delimited JSON-RPC 2.0
 /// on stdin/stdout.
@@ -15,7 +15,7 @@ namespace marrow.mcp
 ///   - vault_reveal  : explicitly reveal a {{v:<id>}} secret (blockable by harness!).
 ///   - memory_sync   : converge with Firebase and re-encode local memories canonically.
 const PROTOCOL_VERSION: str = "2024-11-05"
-const SERVER_NAME: str = "marrow"
+const SERVER_NAME: str = "hemomnesis"
 const SERVER_VERSION: str = "0.1.0"
 
 @derive(std.Json)
@@ -33,13 +33,13 @@ needs {
 std.sys.Stdio,
 std.sys.Clock,
 std.sys.Random,
-marrow.store.MemoryStore,
-marrow.store.VaultStore,
-marrow.sync.RemoteSync,
+hemomnesis.store.MemoryStore,
+hemomnesis.store.VaultStore,
+hemomnesis.sync.RemoteSync,
 }
 fails { std.sys.IoError, std.Malformed, std.io.TooLong }
 {
-std.sys.Stdio.eprintln("marrow MCP server listening on stdio (protocol ${PROTOCOL_VERSION})")
+std.sys.Stdio.eprintln("hemomnesis MCP server listening on stdio (protocol ${PROTOCOL_VERSION})")
 
 let reader = std.io.StdinLineReader.new(.{})
 while reader.next_line()? is .Some(line) {
@@ -60,9 +60,9 @@ priv fn handle_message(raw: str) -> Option<str>
 needs {
 std.sys.Clock,
 std.sys.Random,
-marrow.store.MemoryStore,
-marrow.store.VaultStore,
-marrow.sync.RemoteSync,
+hemomnesis.store.MemoryStore,
+hemomnesis.store.VaultStore,
+hemomnesis.sync.RemoteSync,
 }
 {
 let req = try { std.json.decode<RpcRequest>(raw)? } catch { e =>
@@ -121,9 +121,9 @@ priv fn dispatch_tool_call(params: Option<std.json.Value>) -> str
 needs {
 std.sys.Clock,
 std.sys.Random,
-marrow.store.MemoryStore,
-marrow.store.VaultStore,
-marrow.sync.RemoteSync,
+hemomnesis.store.MemoryStore,
+hemomnesis.store.VaultStore,
+hemomnesis.sync.RemoteSync,
 }
 {
 let p = match params {
@@ -145,33 +145,33 @@ let ns = arg_str(args.clone(), "namespace") ?? "default"
 let tags = arg_str(args.clone(), "tags") ?? ""
 let strip = arg_bool(args.clone(), "strip_stopwords") ?? true
 let now = std.sys.Clock.wall().ns / 1000000
-let id = marrow.store.generate_memory_id(now)
-let saved = marrow.store.save(content, ns, tags, strip, id, now)?
-tool_text_ok(std.json.encode(marrow.types.McpMemory.from_decoded(saved)))
+let id = hemomnesis.store.generate_memory_id(now)
+let saved = hemomnesis.store.save(content, ns, tags, strip, id, now)?
+tool_text_ok(std.json.encode(hemomnesis.types.McpMemory.from_decoded(saved)))
 }
 "memory_search" => {
 let query = arg_str(args.clone(), "query") ?? ""
 let ns = arg_str(args.clone(), "namespace")
 let limit = arg_i64(args.clone(), "limit") ?? 10
-let found = marrow.store.search(query, ns, limit)?
-let out: Vec<marrow.types.McpMemory> = []
+let found = hemomnesis.store.search(query, ns, limit)?
+let out: Vec<hemomnesis.types.McpMemory> = []
 for m in found {
-out.push(marrow.types.McpMemory.from_decoded(m))
+out.push(hemomnesis.types.McpMemory.from_decoded(m))
 }
 tool_text_ok(std.json.encode(out))
 }
 "memory_list" => {
 let ns = arg_str(args.clone(), "namespace")
 let limit = arg_i64(args.clone(), "limit") ?? 20
-let vocab = marrow.store.MemoryStore.load_vocab()?
-let rows = marrow.store.MemoryStore.list_memories(ns, limit)?
-let out: Vec<marrow.types.McpMemory> = []
+let vocab = hemomnesis.store.MemoryStore.load_vocab()?
+let rows = hemomnesis.store.MemoryStore.list_memories(ns, limit)?
+let out: Vec<hemomnesis.types.McpMemory> = []
 for m in rows {
-out.push(marrow.types.McpMemory {
+out.push(hemomnesis.types.McpMemory {
 id: m.id.clone(),
 r#namespace: m.r#namespace.clone(),
 tags: m.tags.clone(),
-text: marrow.codec.decode(m.encoded.clone(), vocab.clone()),
+text: hemomnesis.codec.decode(m.encoded.clone(), vocab.clone()),
 updated_at: m.updated_at,
 score: 0.0,
 })
@@ -180,12 +180,12 @@ tool_text_ok(std.json.encode(out))
 }
 "memory_delete" => {
 let id = arg_str(args.clone(), "id") ?? ""
-let deleted = marrow.store.MemoryStore.delete_memory(id.clone())?
+let deleted = hemomnesis.store.MemoryStore.delete_memory(id.clone())?
 tool_text_ok("{\"id\":\"${id}\",\"deleted\":${deleted}}")
 }
 "memory_stats" => {
-let vc = marrow.store.VaultStore.count()?
-let stats = marrow.store.MemoryStore.get_stats(vc)?
+let vc = hemomnesis.store.VaultStore.count()?
+let stats = hemomnesis.store.MemoryStore.get_stats(vc)?
 tool_text_ok(std.json.encode(stats))
 }
 "vault_reveal" => {
@@ -193,14 +193,14 @@ let raw_ref = arg_str(args.clone(), "ref_id") ?? ""
 // Accept both "k_123" and "{{v:k_123}}".
 let clean1 = raw_ref.strip_prefix("{{v:") ?? raw_ref.clone()
 let clean = clean1.strip_suffix("}}") ?? clean1.clone()
-match marrow.store.VaultStore.get_entry(clean.clone())? {
+match hemomnesis.store.VaultStore.get_entry(clean.clone())? {
 .Some(entry) => tool_text_ok(std.json.encode(entry))
 .None => tool_text_error("Vault entry not found: ${clean}")
 }
 }
 "memory_sync" => {
 let sync_vault = arg_bool(args.clone(), "sync_vault") ?? false
-let report = marrow.sync.reconcile_and_sync(sync_vault)?
+let report = hemomnesis.sync.reconcile_and_sync(sync_vault)?
 tool_text_ok(std.json.encode(report))
 }
 _ => tool_text_error("Unknown tool: ${name}")
@@ -307,12 +307,12 @@ assert !raw_payload.contains("\"vocab_epoch\"")
 test "mcp memory tools omit internal encoding fields and keep essential fields" {
 provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Random.Fixed } {
 provide {
-marrow.store.MemoryStore.Sqlite("/mem.db"),
-marrow.store.VaultStore.Sqlite("/vault.db"),
-marrow.sync.RemoteSync.Noop,
+hemomnesis.store.MemoryStore.Sqlite("/mem.db"),
+hemomnesis.store.VaultStore.Sqlite("/vault.db"),
+hemomnesis.sync.RemoteSync.Noop,
 } {
-marrow.store.MemoryStore.init()?
-marrow.store.VaultStore.init()?
+hemomnesis.store.MemoryStore.init()?
+hemomnesis.store.VaultStore.init()?
 std.sys.Clock.Test.advance(std.time.nanos(1700000000000000000))
 
 // 1. memory_save

@@ -35,7 +35,7 @@ jobs:
 
       - name: Smoke test
         run: |
-          export MARROW_DIR="$(mktemp -d)"
-          ./marrow save "The agent prefers Blood for fast memory" --ns test
-          ./marrow search "blood memory"
-          ./marrow stats
+          export HEMOMNESIS_DIR="$(mktemp -d)"
+          ./hemomnesis save "The agent prefers Blood for fast memory" --ns test
+          ./hemomnesis search "blood memory"
+          ./hemomnesis stats

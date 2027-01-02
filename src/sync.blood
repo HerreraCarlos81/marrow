@@ -1,4 +1,4 @@
-namespace marrow.sync
+namespace hemomnesis.sync
 
 const MAX_RETRIES: i64 = 5
 
@@ -7,33 +7,33 @@ const MAX_RETRIES: i64 = 5
 ///   - RemoteSync.Firestore -> online mode using Firebase Firestore REST API
 ///   - In-memory mock layer   -> used in deterministic multi-device convergence tests
 pub service RemoteSync {
-fn pull_vocab() -> marrow.types.RemoteVocabSnapshot fails { marrow.types.MarrowError }
+fn pull_vocab() -> hemomnesis.types.RemoteVocabSnapshot fails { hemomnesis.types.HemomnesisError }
 
 /// Atomically allocates word -> code in the remote canonical dictionary using
 /// dual-document preconditions (exists: false on BOTH vocab_words/{word} AND
 /// vocab_codes/{code}). If another device won the race, fails with SyncConflict.
-fn allocate_word(entry: marrow.types.VocabEntry) fails { marrow.types.MarrowError }
+fn allocate_word(entry: hemomnesis.types.VocabEntry) fails { hemomnesis.types.HemomnesisError }
 
-fn push_memory(record: marrow.types.MemoryRecord) fails { marrow.types.MarrowError }
-fn pull_memories() -> Vec<marrow.types.MemoryRecord> fails { marrow.types.MarrowError }
+fn push_memory(record: hemomnesis.types.MemoryRecord) fails { hemomnesis.types.HemomnesisError }
+fn pull_memories() -> Vec<hemomnesis.types.MemoryRecord> fails { hemomnesis.types.HemomnesisError }
 
 /// Only called when the user explicitly opts in with --sync-vault.
-fn push_vault_entry(entry: marrow.types.VaultEntry) fails { marrow.types.MarrowError }
-fn pull_vault_entries() -> Vec<marrow.types.VaultEntry> fails { marrow.types.MarrowError }
+fn push_vault_entry(entry: hemomnesis.types.VaultEntry) fails { hemomnesis.types.HemomnesisError }
+fn pull_vault_entries() -> Vec<hemomnesis.types.VaultEntry> fails { hemomnesis.types.HemomnesisError }
 }
 
 /// Offline-first no-op layer.
 pub layer RemoteSync.Noop: RemoteSync {
-fn pull_vocab() -> marrow.types.RemoteVocabSnapshot fails { marrow.types.MarrowError } {
-fail marrow.types.MarrowError.Config { message: "Firebase sync is not configured. Set MARROW_FIREBASE_PROJECT, MARROW_FIREBASE_TOKEN, and MARROW_FIREBASE_UID." }
+fn pull_vocab() -> hemomnesis.types.RemoteVocabSnapshot fails { hemomnesis.types.HemomnesisError } {
+fail hemomnesis.types.HemomnesisError.Config { message: "Firebase sync is not configured. Set HEMOMNESIS_FIREBASE_PROJECT, HEMOMNESIS_FIREBASE_TOKEN, and HEMOMNESIS_FIREBASE_UID." }
 }
-fn allocate_word(_entry: marrow.types.VocabEntry) fails { marrow.types.MarrowError } {
-fail marrow.types.MarrowError.Config { message: "Firebase sync is disabled." }
+fn allocate_word(_entry: hemomnesis.types.VocabEntry) fails { hemomnesis.types.HemomnesisError } {
+fail hemomnesis.types.HemomnesisError.Config { message: "Firebase sync is disabled." }
 }
-fn push_memory(_record: marrow.types.MemoryRecord) fails { marrow.types.MarrowError } { () }
-fn pull_memories() -> Vec<marrow.types.MemoryRecord> fails { marrow.types.MarrowError } { [] }
-fn push_vault_entry(_entry: marrow.types.VaultEntry) fails { marrow.types.MarrowError } { () }
-fn pull_vault_entries() -> Vec<marrow.types.VaultEntry> fails { marrow.types.MarrowError } { [] }
+fn push_memory(_record: hemomnesis.types.MemoryRecord) fails { hemomnesis.types.HemomnesisError } { () }
+fn pull_memories() -> Vec<hemomnesis.types.MemoryRecord> fails { hemomnesis.types.HemomnesisError } { [] }
+fn push_vault_entry(_entry: hemomnesis.types.VaultEntry) fails { hemomnesis.types.HemomnesisError } { () }
+fn pull_vault_entries() -> Vec<hemomnesis.types.VaultEntry> fails { hemomnesis.types.HemomnesisError } { [] }
 }
 
 /// Canonical reconciliation algorithm (pure coordination over Blood effects).
@@ -48,27 +48,27 @@ fn pull_vault_entries() -> Vec<marrow.types.VaultEntry> fails { marrow.types.Mar
 ///      so every local file matches the exact same canonical Firebase Base62 standard!
 ///   4. Push newly reformulated local memories and pull missing/newer remote memories.
 ///   5. Optionally sync vault.db entries ONLY if sync_vault == true.
-pub fn reconcile_and_sync(sync_vault: bool) -> marrow.types.SyncReport
-needs { marrow.store.MemoryStore, marrow.store.VaultStore, RemoteSync }
-fails { marrow.types.MarrowError }
+pub fn reconcile_and_sync(sync_vault: bool) -> hemomnesis.types.SyncReport
+needs { hemomnesis.store.MemoryStore, hemomnesis.store.VaultStore, RemoteSync }
+fails { hemomnesis.types.HemomnesisError }
 {
 let attempt: i64 = 0
 
 while attempt < MAX_RETRIES {
 let remote = RemoteSync.pull_vocab()?
-let local_entries = marrow.store.MemoryStore.list_vocab()?
+let local_entries = hemomnesis.store.MemoryStore.list_vocab()?
 
 // Build lookup maps for the canonical remote vocabulary.
-let canonical_by_word: Map<str, marrow.types.VocabEntry> = Map.new()
+let canonical_by_word: Map<str, hemomnesis.types.VocabEntry> = Map.new()
 let canonical_by_code: Map<str, str> = Map.new()
 let max_seq: i64 = -1
-let canonical_list: Vec<marrow.types.VocabEntry> = []
+let canonical_list: Vec<hemomnesis.types.VocabEntry> = []
 
 for r in remote.entries {
 canonical_by_word.insert(r.word.clone(), r.clone())
 canonical_by_code.insert(r.code.clone(), r.word.clone())
 if r.seq > max_seq { max_seq = r.seq }
-canonical_list.push(marrow.types.VocabEntry {
+canonical_list.push(hemomnesis.types.VocabEntry {
 code: r.code.clone(),
 word: r.word.clone(),
 seq: r.seq,
@@ -93,11 +93,11 @@ remapped_count = remapped_count + 1
 }
 .None => {
 // Word is brand new globally: find the next free Base62 code and allocate atomically.
-while canonical_by_code.get_view(marrow.base62.encode_u64(next_seq.to_u64())) is .Some(_) {
+while canonical_by_code.get_view(hemomnesis.base62.encode_u64(next_seq.to_u64())) is .Some(_) {
 next_seq = next_seq + 1
 }
-let new_code = marrow.base62.encode_u64(next_seq.to_u64())
-let candidate = marrow.types.VocabEntry {
+let new_code = hemomnesis.base62.encode_u64(next_seq.to_u64())
+let candidate = hemomnesis.types.VocabEntry {
 code: new_code.clone(),
 word: l.word.clone(),
 seq: next_seq,
@@ -116,7 +116,7 @@ remapped_count = remapped_count + 1
 allocated_count = allocated_count + 1
 next_seq = next_seq + 1
 } catch {
-marrow.types.MarrowError.SyncConflict { .. } => {
+hemomnesis.types.HemomnesisError.SyncConflict { .. } => {
 // Another device allocated this word or code concurrently — retry from fresh pull!
 had_conflict = true
 break
@@ -134,38 +134,38 @@ continue
 
 // Phase 3: Reformulate ALL local memories in a single atomic SQLite transaction.
 let new_epoch = remote.epoch + (if allocated_count > 0 { 1 } else { 0 })
-let rewritten = marrow.store.MemoryStore.reencode_all(canonical_list, remap, new_epoch)?
+let rewritten = hemomnesis.store.MemoryStore.reencode_all(canonical_list, remap, new_epoch)?
 
 // Phase 4: Push reformulated unsynced local memories, then pull remote memories.
-let unsynced = marrow.store.MemoryStore.list_unsynced_memories()?
+let unsynced = hemomnesis.store.MemoryStore.list_unsynced_memories()?
 let pushed_ids: Vec<str> = []
 for m in unsynced {
 RemoteSync.push_memory(m.clone())?
 pushed_ids.push(m.id.clone())
 }
 if pushed_ids.len() > 0 {
-marrow.store.MemoryStore.mark_memories_synced(pushed_ids.clone())?
+hemomnesis.store.MemoryStore.mark_memories_synced(pushed_ids.clone())?
 }
 
 let remote_memories = RemoteSync.pull_memories()?
 for rm in remote_memories {
-marrow.store.MemoryStore.upsert_remote_memory(rm)?
+hemomnesis.store.MemoryStore.upsert_remote_memory(rm)?
 }
 
 // Phase 5: Optional Vault sync (OFF by default for safety!).
 let vault_synced: i64 = 0
 if sync_vault {
-let local_vault = marrow.store.VaultStore.list_entries()?
+let local_vault = hemomnesis.store.VaultStore.list_entries()?
 for ve in local_vault {
 RemoteSync.push_vault_entry(ve)?
 vault_synced = vault_synced + 1
 }
 let remote_vault = RemoteSync.pull_vault_entries()?
-marrow.store.VaultStore.put_entries(remote_vault.clone())?
+hemomnesis.store.VaultStore.put_entries(remote_vault.clone())?
 vault_synced = vault_synced + (remote_vault.len().to_i64())
 }
 
-return marrow.types.SyncReport {
+return hemomnesis.types.SyncReport {
 remote_vocab_pulled: remote.entries.len().to_i64(),
 new_words_allocated: allocated_count,
 local_codes_remapped: remapped_count,
@@ -178,7 +178,7 @@ retries: attempt,
 }
 }
 
-fail marrow.types.MarrowError.SyncConflict {
+fail hemomnesis.types.HemomnesisError.SyncConflict {
 message: "Exceeded maximum retries ($MAX_RETRIES) while converging canonical vocabulary."
 }
 }
@@ -192,10 +192,10 @@ message: "Exceeded maximum retries ($MAX_RETRIES) while converging canonical voc
 //
 // Collection layout inside Firestore:
 //   projects/{project}/databases/(default)/documents/users/{uid}/
-//     - marrow_vocab_words/{url_encoded_word}   (fields: code, word, seq)
-//     - marrow_vocab_codes/{base62_code}        (fields: code, word, seq)
-//     - marrow_memories/{memory_id}             (fields: id, namespace, tags, encoded, ...)
-//     - marrow_vault/{vault_id}                 (only written if --sync-vault)
+//     - hemomnesis_vocab_words/{url_encoded_word}   (fields: code, word, seq)
+//     - hemomnesis_vocab_codes/{base62_code}        (fields: code, word, seq)
+//     - hemomnesis_memories/{memory_id}             (fields: id, namespace, tags, encoded, ...)
+//     - hemomnesis_vault/{vault_id}                 (only written if --sync-vault)
 
 pub struct FirestoreConfig {
 pub project_id: str,
@@ -268,43 +268,43 @@ page_token != ""
 
 /// Clear error for 401/403: Firebase ID tokens expire after ~1h and are not refreshed automatically.
 priv fn firestore_auth_error_message(op: str, status: str) -> str {
-"Firestore ${op} HTTP ${status}: authentication rejected; the Firebase ID token has probably expired (tokens last ~1h). Set a fresh MARROW_FIREBASE_TOKEN and re-run sync."
+"Firestore ${op} HTTP ${status}: authentication rejected; the Firebase ID token has probably expired (tokens last ~1h). Set a fresh HEMOMNESIS_FIREBASE_TOKEN and re-run sync."
 }
 
 /// GET one Firestore list page and return its body. 404 (collection absent) yields "{}",
 /// which parses as an empty final page.
 priv fn firestore_get_page(cfg: FirestoreConfig, url: str, op: str) -> str
 needs { http.Client }
-fails { marrow.types.MarrowError }
+fails { hemomnesis.types.HemomnesisError }
 {
 let resp = try {
 http.Client.get(url, headers: [("Authorization", "Bearer ${cfg.bearer_token}")])?
 } catch { e =>
-fail marrow.types.MarrowError.Sync { message: "Firestore ${op} failed: $e" }
+fail hemomnesis.types.HemomnesisError.Sync { message: "Firestore ${op} failed: $e" }
 }
 if resp.status == 401 || resp.status == 403 {
-fail marrow.types.MarrowError.Sync { message: firestore_auth_error_message(op.clone(), "${resp.status}") }
+fail hemomnesis.types.HemomnesisError.Sync { message: firestore_auth_error_message(op.clone(), "${resp.status}") }
 }
 if resp.status == 404 { return "{}" }
 if resp.status >= 400 {
-fail marrow.types.MarrowError.Sync { message: "Firestore ${op} HTTP ${resp.status}: ${std.text.from_utf8_lossy(resp.body)}" }
+fail hemomnesis.types.HemomnesisError.Sync { message: "Firestore ${op} HTTP ${resp.status}: ${std.text.from_utf8_lossy(resp.body)}" }
 }
 std.text.from_utf8_lossy(resp.body)
 }
 
 /// Appends a vocab page to the accumulated snapshot; epoch = max seq across ALL pages.
-priv fn merge_vocab_page(acc: marrow.types.RemoteVocabSnapshot, page: marrow.types.RemoteVocabSnapshot) -> marrow.types.RemoteVocabSnapshot {
+priv fn merge_vocab_page(acc: hemomnesis.types.RemoteVocabSnapshot, page: hemomnesis.types.RemoteVocabSnapshot) -> hemomnesis.types.RemoteVocabSnapshot {
 let entries = acc.entries.clone()
 for e in page.entries { entries.push(e.clone()) }
 let epoch = acc.epoch
 if page.epoch > epoch { epoch = page.epoch }
-marrow.types.RemoteVocabSnapshot { entries, epoch }
+hemomnesis.types.RemoteVocabSnapshot { entries, epoch }
 }
 
 pub layer RemoteSync.Firestore(cfg: FirestoreConfig): RemoteSync needs { http.Client } {
-fn pull_vocab() -> marrow.types.RemoteVocabSnapshot fails { marrow.types.MarrowError } {
-let base = "${cfg.base_url}/v1/${doc_root(cfg.clone())}/marrow_vocab_words?pageSize=1000"
-let acc = marrow.types.RemoteVocabSnapshot { entries: [], epoch: 0 }
+fn pull_vocab() -> hemomnesis.types.RemoteVocabSnapshot fails { hemomnesis.types.HemomnesisError } {
+let base = "${cfg.base_url}/v1/${doc_root(cfg.clone())}/hemomnesis_vocab_words?pageSize=1000"
+let acc = hemomnesis.types.RemoteVocabSnapshot { entries: [], epoch: 0 }
 let token = ""
 let more = true
 while more {
@@ -317,10 +317,10 @@ more = has_next_page(token.clone())
 acc
 }
 
-fn allocate_word(entry: marrow.types.VocabEntry) fails { marrow.types.MarrowError } {
+fn allocate_word(entry: hemomnesis.types.VocabEntry) fails { hemomnesis.types.HemomnesisError } {
 let root = doc_root(cfg.clone())
-let word_doc = "${root}/marrow_vocab_words/${url_encode(entry.word.clone())}"
-let code_doc = "${root}/marrow_vocab_codes/${entry.code}"
+let word_doc = "${root}/hemomnesis_vocab_words/${url_encode(entry.word.clone())}"
+let code_doc = "${root}/hemomnesis_vocab_codes/${entry.code}"
 let w_esc = json_escape(entry.word.clone())
 let c_esc = json_escape(entry.code.clone())
 let seq = entry.seq
@@ -339,23 +339,23 @@ http.Client.post(url, http.ClientBody.Json { data: body }, headers: [
 ("Content-Type", "application/json"),
 ])?
 } catch { e =>
-fail marrow.types.MarrowError.Sync { message: "Firestore allocate_word failed: $e" }
+fail hemomnesis.types.HemomnesisError.Sync { message: "Firestore allocate_word failed: $e" }
 }
 
 if resp.status == 401 || resp.status == 403 {
-fail marrow.types.MarrowError.Sync { message: firestore_auth_error_message("allocate_word", "${resp.status}") }
+fail hemomnesis.types.HemomnesisError.Sync { message: firestore_auth_error_message("allocate_word", "${resp.status}") }
 }
 
 if resp.status == 400 || resp.status == 409 || resp.status == 412 {
-fail marrow.types.MarrowError.SyncConflict { message: "Concurrent allocation conflict for '${entry.word}' -> '${entry.code}'" }
+fail hemomnesis.types.HemomnesisError.SyncConflict { message: "Concurrent allocation conflict for '${entry.word}' -> '${entry.code}'" }
 }
 if resp.status >= 400 {
-fail marrow.types.MarrowError.Sync { message: "Firestore commit HTTP ${resp.status}: ${std.text.from_utf8_lossy(resp.body)}" }
+fail hemomnesis.types.HemomnesisError.Sync { message: "Firestore commit HTTP ${resp.status}: ${std.text.from_utf8_lossy(resp.body)}" }
 }
 }
 
-fn push_memory(record: marrow.types.MemoryRecord) fails { marrow.types.MarrowError } {
-let url = "${cfg.base_url}/v1/${doc_root(cfg.clone())}/marrow_memories/${url_encode(record.id.clone())}"
+fn push_memory(record: hemomnesis.types.MemoryRecord) fails { hemomnesis.types.HemomnesisError } {
+let url = "${cfg.base_url}/v1/${doc_root(cfg.clone())}/hemomnesis_memories/${url_encode(record.id.clone())}"
 let body = "{\"fields\":{"
 body.push("\"id\":{\"stringValue\":\"${json_escape(record.id)}\"},")
 let ns_esc = json_escape(record.r#namespace)
@@ -374,19 +374,19 @@ http.Client.patch(url, http.ClientBody.Json { data: body }, headers: [
 ("Content-Type", "application/json"),
 ])?
 } catch { e =>
-fail marrow.types.MarrowError.Sync { message: "Firestore push_memory failed: $e" }
+fail hemomnesis.types.HemomnesisError.Sync { message: "Firestore push_memory failed: $e" }
 }
 if resp.status == 401 || resp.status == 403 {
-fail marrow.types.MarrowError.Sync { message: firestore_auth_error_message("push_memory", "${resp.status}") }
+fail hemomnesis.types.HemomnesisError.Sync { message: firestore_auth_error_message("push_memory", "${resp.status}") }
 }
 if resp.status >= 400 {
-fail marrow.types.MarrowError.Sync { message: "Firestore push HTTP ${resp.status}: ${std.text.from_utf8_lossy(resp.body)}" }
+fail hemomnesis.types.HemomnesisError.Sync { message: "Firestore push HTTP ${resp.status}: ${std.text.from_utf8_lossy(resp.body)}" }
 }
 }
 
-fn pull_memories() -> Vec<marrow.types.MemoryRecord> fails { marrow.types.MarrowError } {
-let base = "${cfg.base_url}/v1/${doc_root(cfg.clone())}/marrow_memories?pageSize=1000"
-let out: Vec<marrow.types.MemoryRecord> = []
+fn pull_memories() -> Vec<hemomnesis.types.MemoryRecord> fails { hemomnesis.types.HemomnesisError } {
+let base = "${cfg.base_url}/v1/${doc_root(cfg.clone())}/hemomnesis_memories?pageSize=1000"
+let out: Vec<hemomnesis.types.MemoryRecord> = []
 let token = ""
 let more = true
 while more {
@@ -399,8 +399,8 @@ more = has_next_page(token.clone())
 out
 }
 
-fn push_vault_entry(entry: marrow.types.VaultEntry) fails { marrow.types.MarrowError } {
-let url = "${cfg.base_url}/v1/${doc_root(cfg.clone())}/marrow_vault/${url_encode(entry.id.clone())}"
+fn push_vault_entry(entry: hemomnesis.types.VaultEntry) fails { hemomnesis.types.HemomnesisError } {
+let url = "${cfg.base_url}/v1/${doc_root(cfg.clone())}/hemomnesis_vault/${url_encode(entry.id.clone())}"
 let body = "{\"fields\":{"
 body.push("\"id\":{\"stringValue\":\"${json_escape(entry.id)}\"},")
 body.push("\"kind\":{\"stringValue\":\"${json_escape(entry.kind)}\"},")
@@ -414,19 +414,19 @@ http.Client.patch(url, http.ClientBody.Json { data: body }, headers: [
 ("Content-Type", "application/json"),
 ])?
 } catch { e =>
-fail marrow.types.MarrowError.Sync { message: "Firestore push_vault_entry failed: $e" }
+fail hemomnesis.types.HemomnesisError.Sync { message: "Firestore push_vault_entry failed: $e" }
 }
 if resp.status == 401 || resp.status == 403 {
-fail marrow.types.MarrowError.Sync { message: firestore_auth_error_message("push_vault_entry", "${resp.status}") }
+fail hemomnesis.types.HemomnesisError.Sync { message: firestore_auth_error_message("push_vault_entry", "${resp.status}") }
 }
 if resp.status >= 400 {
-fail marrow.types.MarrowError.Sync { message: "Firestore vault push HTTP ${resp.status}: ${std.text.from_utf8_lossy(resp.body)}" }
+fail hemomnesis.types.HemomnesisError.Sync { message: "Firestore vault push HTTP ${resp.status}: ${std.text.from_utf8_lossy(resp.body)}" }
 }
 }
 
-fn pull_vault_entries() -> Vec<marrow.types.VaultEntry> fails { marrow.types.MarrowError } {
-let base = "${cfg.base_url}/v1/${doc_root(cfg.clone())}/marrow_vault?pageSize=1000"
-let out: Vec<marrow.types.VaultEntry> = []
+fn pull_vault_entries() -> Vec<hemomnesis.types.VaultEntry> fails { hemomnesis.types.HemomnesisError } {
+let base = "${cfg.base_url}/v1/${doc_root(cfg.clone())}/hemomnesis_vault?pageSize=1000"
+let out: Vec<hemomnesis.types.VaultEntry> = []
 let token = ""
 let more = true
 while more {
@@ -495,20 +495,20 @@ priv struct FsVaultDoc { pub fields: FsVaultFields }
 @derive(std.Json)
 priv struct FsVaultList { pub documents: Vec<FsVaultDoc> = [], pub nextPageToken: str = "" }
 
-priv struct FsVocabPage { pub snapshot: marrow.types.RemoteVocabSnapshot, pub next_page_token: str }
-priv struct FsMemoryPage { pub records: Vec<marrow.types.MemoryRecord>, pub next_page_token: str }
-priv struct FsVaultPage { pub entries: Vec<marrow.types.VaultEntry>, pub next_page_token: str }
+priv struct FsVocabPage { pub snapshot: hemomnesis.types.RemoteVocabSnapshot, pub next_page_token: str }
+priv struct FsMemoryPage { pub records: Vec<hemomnesis.types.MemoryRecord>, pub next_page_token: str }
+priv struct FsVaultPage { pub entries: Vec<hemomnesis.types.VaultEntry>, pub next_page_token: str }
 
-priv fn parse_firestore_vocab_page(body: str) -> FsVocabPage fails { marrow.types.MarrowError } {
+priv fn parse_firestore_vocab_page(body: str) -> FsVocabPage fails { hemomnesis.types.HemomnesisError } {
 let parsed = try { std.json.decode<FsVocabList>(body)? } catch { e =>
-fail marrow.types.MarrowError.Serialization { message: "Invalid Firestore vocab JSON: $e" }
+fail hemomnesis.types.HemomnesisError.Serialization { message: "Invalid Firestore vocab JSON: $e" }
 }
-let entries: Vec<marrow.types.VocabEntry> = []
+let entries: Vec<hemomnesis.types.VocabEntry> = []
 let max_seq: i64 = 0
 for d in parsed.documents {
 let seq = std.num.parse_i64(d.fields.seq.integerValue) ?? 0
 if seq > max_seq { max_seq = seq }
-entries.push(marrow.types.VocabEntry {
+entries.push(hemomnesis.types.VocabEntry {
 word: d.fields.word.stringValue.clone(),
 code: d.fields.code.stringValue.clone(),
 seq,
@@ -516,18 +516,18 @@ is_canonical: 1,
 })
 }
 FsVocabPage {
-snapshot: marrow.types.RemoteVocabSnapshot { entries, epoch: max_seq },
+snapshot: hemomnesis.types.RemoteVocabSnapshot { entries, epoch: max_seq },
 next_page_token: parsed.nextPageToken.clone(),
 }
 }
 
-priv fn parse_firestore_memory_page(body: str) -> FsMemoryPage fails { marrow.types.MarrowError } {
+priv fn parse_firestore_memory_page(body: str) -> FsMemoryPage fails { hemomnesis.types.HemomnesisError } {
 let parsed = try { std.json.decode<FsMemoryList>(body)? } catch { e =>
-fail marrow.types.MarrowError.Serialization { message: "Invalid Firestore memory JSON: $e" }
+fail hemomnesis.types.HemomnesisError.Serialization { message: "Invalid Firestore memory JSON: $e" }
 }
-let out: Vec<marrow.types.MemoryRecord> = []
+let out: Vec<hemomnesis.types.MemoryRecord> = []
 for d in parsed.documents {
-out.push(marrow.types.MemoryRecord {
+out.push(hemomnesis.types.MemoryRecord {
 id: d.fields.id.stringValue.clone(),
 r#namespace: d.fields.r#namespace.stringValue.clone(),
 tags: d.fields.tags.stringValue.clone(),
@@ -542,13 +542,13 @@ synced: 1,
 FsMemoryPage { records: out, next_page_token: parsed.nextPageToken.clone() }
 }
 
-priv fn parse_firestore_vault_page(body: str) -> FsVaultPage fails { marrow.types.MarrowError } {
+priv fn parse_firestore_vault_page(body: str) -> FsVaultPage fails { hemomnesis.types.HemomnesisError } {
 let parsed = try { std.json.decode<FsVaultList>(body)? } catch { e =>
-fail marrow.types.MarrowError.Serialization { message: "Invalid Firestore vault JSON: $e" }
+fail hemomnesis.types.HemomnesisError.Serialization { message: "Invalid Firestore vault JSON: $e" }
 }
-let out: Vec<marrow.types.VaultEntry> = []
+let out: Vec<hemomnesis.types.VaultEntry> = []
 for d in parsed.documents {
-out.push(marrow.types.VaultEntry {
+out.push(hemomnesis.types.VaultEntry {
 id: d.fields.id.stringValue.clone(),
 kind: d.fields.kind.stringValue.clone(),
 value: d.fields.value.stringValue.clone(),
@@ -559,7 +559,7 @@ FsVaultPage { entries: out, next_page_token: parsed.nextPageToken.clone() }
 }
 
 test "firestore page url escapes token and pagination ends without token" {
-let base = "https://fs.test/v1/users/u/marrow_memories?pageSize=1000"
+let base = "https://fs.test/v1/users/u/hemomnesis_memories?pageSize=1000"
 assert firestore_page_url(base.clone(), "") == base
 assert firestore_page_url(base.clone(), "ab/c+d=e f") == "${base}&pageToken=ab%2Fc%2Bd%3De%20f"
 assert has_next_page("T1")
@@ -572,7 +572,7 @@ assert p1.next_page_token == "T1"
 let p2 = parse_firestore_vocab_page("{\"documents\":[{\"fields\":{\"word\":{\"stringValue\":\"beta\"},\"code\":{\"stringValue\":\"3\"},\"seq\":{\"integerValue\":\"3\"}}}]}")?
 assert p2.next_page_token == ""
 assert !has_next_page(p2.next_page_token.clone())
-let acc = merge_vocab_page(marrow.types.RemoteVocabSnapshot { entries: [], epoch: 0 }, p1.snapshot.clone())
+let acc = merge_vocab_page(hemomnesis.types.RemoteVocabSnapshot { entries: [], epoch: 0 }, p1.snapshot.clone())
 acc = merge_vocab_page(acc, p2.snapshot.clone())
 assert acc.entries.len() == 2
 assert acc.epoch == 7
@@ -590,10 +590,10 @@ assert v.entries.len() == 1
 assert v.next_page_token == ""
 }
 
-test "firestore 401/403 message points to expired MARROW_FIREBASE_TOKEN" {
+test "firestore 401/403 message points to expired HEMOMNESIS_FIREBASE_TOKEN" {
 let msg = firestore_auth_error_message("pull_vocab", "401")
 assert msg.starts_with("Firestore pull_vocab HTTP 401:")
-assert msg.ends_with("Set a fresh MARROW_FIREBASE_TOKEN and re-run sync.")
+assert msg.ends_with("Set a fresh HEMOMNESIS_FIREBASE_TOKEN and re-run sync.")
 }
 
 test "json_escape emits two-char escapes for control characters" {

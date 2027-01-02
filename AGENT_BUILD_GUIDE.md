@@ -1,8 +1,8 @@
-# Agent Build Guide — Marrow on Linux/macOS
+# Agent Build Guide — Hemomnesis on Linux/macOS
 
-Written for an AI coding agent compiling and verifying Marrow from a clean
+Written for an AI coding agent compiling and verifying Hemomnesis from a clean
 clone. Follow the steps in order; each step lists the expected result and the
-common failure modes. Repository: https://github.com/HerreraCarlos81/marrow
+common failure modes. Repository: https://github.com/HerreraCarlos81/hemomnesis
 
 ## Step 0 — Prerequisites
 
@@ -19,7 +19,7 @@ export PATH="$HOME/.blood/bin:$PATH"
 blood --version
 ```
 
-Expected: `blood 0.0.27` or newer. Marrow targets Blood **0.0.27+**; older
+Expected: `blood 0.0.27` or newer. Hemomnesis targets Blood **0.0.27+**; older
 toolchains will reject current syntax/signatures.
 
 > Do **not** use the old installer URL
@@ -44,8 +44,8 @@ The toolchain also ships an agent skill at
 ## Step 2 — Clone and lock dependencies
 
 ```sh
-git clone https://github.com/HerreraCarlos81/marrow.git
-cd marrow
+git clone https://github.com/HerreraCarlos81/hemomnesis.git
+cd hemomnesis
 blood pkg lock
 ```
 
@@ -96,7 +96,7 @@ that already bit us once (pre-alpha churn):
 blood build --release
 ```
 
-Expected: `ok: built marrow.main -> marrow` and a `./marrow` binary
+Expected: `ok: built hemomnesis.main -> hemomnesis` and a `./hemomnesis` binary
 (~7 MB). Optional cross-builds:
 
 ```sh
@@ -112,14 +112,14 @@ config with absolute paths.
 Use a throwaway data directory so you never touch real memories:
 
 ```sh
-export MARROW_DIR="$(mktemp -d)"
-./marrow save "The agent prefers Blood with api key sk-proj-1234567890" --ns test
-./marrow search "blood"            # exact
-./marrow search "blod"             # fuzzy typo -> still finds it
-./marrow search "memoria"          # accent-insensitive
-./marrow list --ns test
-./marrow stats
-./marrow mcp                       # MCP JSON-RPC over stdio; Ctrl+C to stop
+export HEMOMNESIS_DIR="$(mktemp -d)"
+./hemomnesis save "The agent prefers Blood with api key sk-proj-1234567890" --ns test
+./hemomnesis search "blood"            # exact
+./hemomnesis search "blod"             # fuzzy typo -> still finds it
+./hemomnesis search "memoria"          # accent-insensitive
+./hemomnesis list --ns test
+./hemomnesis stats
+./hemomnesis mcp                       # MCP JSON-RPC over stdio; Ctrl+C to stop
 ```
 
 Expected: the save output shows the secret replaced by `{{v:…}}` and a short
@@ -129,7 +129,7 @@ compression savings.
 ## Step 6 — Wire it into an agent
 
 Point any MCP client at the binary (absolute path) with args `["mcp"]` and
-`MARROW_DIR` set. Ready-made snippets for Claude Code, Codex, OpenCode,
+`HEMOMNESIS_DIR` set. Ready-made snippets for Claude Code, Codex, OpenCode,
 Cursor/VS Code and generic stdio clients are in the
 [README](README.md#connect-your-agent-mcp). A generic example is in
 [`examples/mcp.json`](examples/mcp.json). Agents that read skills can load
@@ -151,6 +151,6 @@ Cursor/VS Code and generic stdio clients are in the
   `python3 tools/migrate_accent_folding.py <path-to-memory.db> --dry-run`
   first; it backs up, merges folded entries and re-encodes memories
   idempotently.
-- **Sync errors** — Firebase sync needs `MARROW_FIREBASE_PROJECT`,
-  `MARROW_FIREBASE_UID` and `MARROW_FIREBASE_TOKEN`; it is experimental and
+- **Sync errors** — Firebase sync needs `HEMOMNESIS_FIREBASE_PROJECT`,
+  `HEMOMNESIS_FIREBASE_UID` and `HEMOMNESIS_FIREBASE_TOKEN`; it is experimental and
   not yet validated end-to-end. Everything else works fully offline.

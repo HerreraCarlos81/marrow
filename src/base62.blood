@@ -1,4 +1,4 @@
-namespace marrow.base62
+namespace hemomnesis.base62
 
 /// Base62 alphabet (0-9, a-z, A-Z) — 62 URL-safe, JSON-safe, ASCII characters.
 ///
@@ -66,14 +66,14 @@ std.text.from_utf8_lossy(out_bytes)
 
 /// Decodes a canonical Base62 string back into its u64 sequence ID.
 /// Rejects empty strings, non-Base62 characters, and non-canonical leading zeros (e.g. "00").
-pub fn decode_u64(s: str) -> u64 fails { marrow.types.MarrowError } {
+pub fn decode_u64(s: str) -> u64 fails { hemomnesis.types.HemomnesisError } {
 if s.len() == 0 {
-fail marrow.types.MarrowError.InvalidBase62 { input: s.clone() }
+fail hemomnesis.types.HemomnesisError.InvalidBase62 { input: s.clone() }
 }
 
 let bytes = std.bytes.of_str(s)
 if bytes.len() > 1 && bytes[0] == 48 {
-fail marrow.types.MarrowError.InvalidBase62 { input: s.clone() }
+fail hemomnesis.types.HemomnesisError.InvalidBase62 { input: s.clone() }
 }
 
 let acc: u64 = 0
@@ -83,7 +83,7 @@ match byte_to_digit(b) {
 acc = acc * BASE + d
 }
 .None => {
-fail marrow.types.MarrowError.InvalidBase62 { input: s.clone() }
+fail hemomnesis.types.HemomnesisError.InvalidBase62 { input: s.clone() }
 }
 }
 }

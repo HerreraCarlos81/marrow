@@ -1,9 +1,9 @@
 #!/bin/sh
-# Marrow installer: installs Blood if needed, builds Marrow, prints MCP config.
+# Hemomnesis installer: installs Blood if needed, builds Hemomnesis, prints MCP config.
 # Usage: ./install.sh [--data-dir DIR]
 set -eu
 
-DATA_DIR="${MARROW_DIR:-$HOME/.marrow}"
+DATA_DIR="${HEMOMNESIS_DIR:-$HOME/.hemomnesis}"
 if [ "${1:-}" = "--data-dir" ] && [ -n "${2:-}" ]; then
   DATA_DIR="$2"
 fi
@@ -43,24 +43,24 @@ echo "Building release binary..."
 blood build --release
 
 mkdir -p "$DATA_DIR"
-BIN="$REPO_DIR/marrow"
+BIN="$REPO_DIR/hemomnesis"
 
 echo ""
-echo "Marrow is ready: $BIN"
+echo "Hemomnesis is ready: $BIN"
 echo "Data directory:  $DATA_DIR"
 echo ""
 echo "Try it:"
-echo "  MARROW_DIR=\"$DATA_DIR\" \"$BIN\" save \"The agent prefers Blood for fast memory\""
-echo "  MARROW_DIR=\"$DATA_DIR\" \"$BIN\" search \"blood memory\""
+echo "  HEMOMNESIS_DIR=\"$DATA_DIR\" \"$BIN\" save \"The agent prefers Blood for fast memory\""
+echo "  HEMOMNESIS_DIR=\"$DATA_DIR\" \"$BIN\" search \"blood memory\""
 echo ""
 echo "MCP config (paste into your agent's MCP settings):"
 cat <<EOF
 {
   "mcpServers": {
-    "marrow": {
+    "hemomnesis": {
       "command": "$BIN",
       "args": ["mcp"],
-      "env": { "MARROW_DIR": "$DATA_DIR" }
+      "env": { "HEMOMNESIS_DIR": "$DATA_DIR" }
     }
   }
 }

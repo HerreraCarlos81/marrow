@@ -1,12 +1,18 @@
-# Marrow
+# Hemomnesis
 
 **Compact, canonical memory for AI agents — written in [Blood](https://github.com/anomalyco/blood).**
 
-Marrow gives any agent a persistent memory it can save to and search in
+Hemomnesis gives any agent a persistent memory it can save to and search in
 milliseconds, without a server, an account, or an API key. Memories are
 compressed into short Base62 codes; secrets (API keys, emails, URLs, UUIDs)
 are automatically isolated into a separate vault database and never enter the
 searchable vocabulary.
+
+The name: *hemo* (blood) + *anamnesis* — the amplified memory response on
+second exposure, when the body remembers and reacts stronger. Written in
+Blood, Hemomnesis gives agents that same second-exposure recall.
+(Formerly Marrow, renamed 2027-01-01 after name collisions with existing
+memory MCPs.)
 
 - **One binary, zero services.** CLI + MCP server (JSON-RPC 2.0 over stdio).
 - **~67% smaller payloads** in benchmarks: each distinct word becomes a short
@@ -19,7 +25,7 @@ searchable vocabulary.
 - **Public domain.** [Unlicense](LICENSE) — fork it, sell it, embed it, no
   restrictions.
 
-> ⚠️ **Pre-alpha.** Marrow is built on Blood, which is early pre-alpha with no
+> ⚠️ **Pre-alpha.** Hemomnesis is built on Blood, which is early pre-alpha with no
 > backward-compatibility guarantee before 1.0. Blood's cryptography and TLS
 > are unaudited — do not rely on them in production. The optional Firebase
 > sync compiles but has not been exercised end-to-end yet (see
@@ -34,9 +40,9 @@ Requirements: Linux x86-64/arm64 or macOS on Apple Silicon, Clang 16+.
 curl -fsSL https://blood-lang.org/install.sh | sh
 export PATH="$HOME/.blood/bin:$PATH"
 
-# 2. Clone and build Marrow
-git clone https://github.com/HerreraCarlos81/marrow.git
-cd marrow
+# 2. Clone and build Hemomnesis
+git clone https://github.com/HerreraCarlos81/hemomnesis.git
+cd hemomnesis
 ./install.sh
 ```
 
@@ -51,25 +57,25 @@ blood pkg lock && blood check && blood test && blood build --release
 First memory:
 
 ```sh
-./marrow save "The agent prefers Blood with api key sk-proj-1234567890" --ns test
+./hemomnesis save "The agent prefers Blood with api key sk-proj-1234567890" --ns test
 # Saved m_… [test]
 #   raw    : 55 bytes
 #   encoded: 31 bytes -> 0 1 2 3 4 5 {{v:a_…}}
 #   decoded: agent prefers blood with api key {{v:a_…}}
 
-./marrow search "blood"
-./marrow list --ns test
-./marrow stats
+./hemomnesis search "blood"
+./hemomnesis list --ns test
+./hemomnesis stats
 ```
 
 Note what happened: stopwords were stripped, the API key was isolated into
-the vault, and the rest became Base62 codes. Data lives in `~/.marrow` by
-default (`memory.db` + `vault.db`); set `MARROW_DIR` to move it.
+the vault, and the rest became Base62 codes. Data lives in `~/.hemomnesis` by
+default (`memory.db` + `vault.db`); set `HEMOMNESIS_DIR` to move it.
 
 ## Connect your agent (MCP)
 
-Marrow speaks MCP over stdio: `marrow mcp`. Every MCP-capable agent uses the
-same shape — a command, `["mcp"]` as args, and optionally `MARROW_DIR`. Use
+Hemomnesis speaks MCP over stdio: `hemomnesis mcp`. Every MCP-capable agent uses the
+same shape — a command, `["mcp"]` as args, and optionally `HEMOMNESIS_DIR`. Use
 absolute paths (run `./install.sh` and copy its output). Tools exposed:
 `memory_save`, `memory_search`, `memory_list`, `memory_delete`,
 `memory_stats`, `vault_reveal`, `memory_sync`.
@@ -77,7 +83,7 @@ absolute paths (run `./install.sh` and copy its output). Tools exposed:
 ### Claude Code
 
 ```sh
-claude mcp add marrow -- /absolute/path/to/marrow mcp
+claude mcp add hemomnesis -- /absolute/path/to/hemomnesis mcp
 ```
 
 Or in `.mcp.json` at your project root:
@@ -85,10 +91,10 @@ Or in `.mcp.json` at your project root:
 ```json
 {
   "mcpServers": {
-    "marrow": {
-      "command": "/absolute/path/to/marrow",
+    "hemomnesis": {
+      "command": "/absolute/path/to/hemomnesis",
       "args": ["mcp"],
-      "env": { "MARROW_DIR": "/absolute/path/to/.marrow" }
+      "env": { "HEMOMNESIS_DIR": "/absolute/path/to/.hemomnesis" }
     }
   }
 }
@@ -99,10 +105,10 @@ Or in `.mcp.json` at your project root:
 In `~/.codex/config.toml`:
 
 ```toml
-[mcp_servers.marrow]
-command = "/absolute/path/to/marrow"
+[mcp_servers.hemomnesis]
+command = "/absolute/path/to/hemomnesis"
 args = ["mcp"]
-env = { MARROW_DIR = "/absolute/path/to/.marrow" }
+env = { HEMOMNESIS_DIR = "/absolute/path/to/.hemomnesis" }
 ```
 
 ### OpenCode
@@ -113,10 +119,10 @@ In `opencode.json`:
 {
   "$schema": "https://opencode.ai/config.json",
   "mcp": {
-    "marrow": {
+    "hemomnesis": {
       "type": "local",
-      "command": ["/absolute/path/to/marrow", "mcp"],
-      "environment": { "MARROW_DIR": "/absolute/path/to/.marrow" },
+      "command": ["/absolute/path/to/hemomnesis", "mcp"],
+      "environment": { "HEMOMNESIS_DIR": "/absolute/path/to/.hemomnesis" },
       "enabled": true
     }
   }
@@ -131,10 +137,10 @@ shape; VS Code uses the same fields under `"servers"` in `.vscode/mcp.json`:
 ```json
 {
   "mcpServers": {
-    "marrow": {
-      "command": "/absolute/path/to/marrow",
+    "hemomnesis": {
+      "command": "/absolute/path/to/hemomnesis",
       "args": ["mcp"],
-      "env": { "MARROW_DIR": "/absolute/path/to/.marrow" }
+      "env": { "HEMOMNESIS_DIR": "/absolute/path/to/.hemomnesis" }
     }
   }
 }
@@ -148,29 +154,29 @@ no credentials:
 ```json
 {
   "mcpServers": {
-    "marrow": {
-      "command": "/absolute/path/to/marrow",
+    "hemomnesis": {
+      "command": "/absolute/path/to/hemomnesis",
       "args": ["mcp"],
-      "env": { "MARROW_DIR": "/absolute/path/to/.marrow" }
+      "env": { "HEMOMNESIS_DIR": "/absolute/path/to/.hemomnesis" }
     }
   }
 }
 ```
 
-Sharing one `MARROW_DIR` between agents shares one memory (SQLite locking
+Sharing one `HEMOMNESIS_DIR` between agents shares one memory (SQLite locking
 applies); give each agent its own directory for isolation, and use namespaces
 to separate projects inside one store.
 
 ### No MCP? Use the CLI
 
 ```sh
-marrow save "Carlos prefers ethanol: measured 11.8 km/l vs 12.5 gasoline" --ns global
-marrow search "ethanol consumption"          # ranked, accent-insensitive, fuzzy
-marrow search "notebook orcameto"            # typo? fuzzy still finds "orcamento"
-marrow list --ns global --limit 20
-marrow delete m_xxxxxxxx
-marrow vault-reveal '{{v:a_xxxxxxxx}}'       # only when you truly need the secret
-marrow stats
+hemomnesis save "Carlos prefers ethanol: measured 11.8 km/l vs 12.5 gasoline" --ns global
+hemomnesis search "ethanol consumption"          # ranked, accent-insensitive, fuzzy
+hemomnesis search "notebook orcameto"            # typo? fuzzy still finds "orcamento"
+hemomnesis list --ns global --limit 20
+hemomnesis delete m_xxxxxxxx
+hemomnesis vault-reveal '{{v:a_xxxxxxxx}}'       # only when you truly need the secret
+hemomnesis stats
 ```
 
 ## How it works
@@ -204,7 +210,7 @@ memory by how many distinct query terms it contains:
 (vocabulary + encoded memories) and `vault.db` (secrets). Back them up like
 any file; inspect them with any SQLite tool.
 
-**Canonical sync (optional):** with Firebase configured, `marrow sync`
+**Canonical sync (optional):** with Firebase configured, `hemomnesis sync`
 reconciles the local vocabulary against a canonical Firestore dictionary and
 re-encodes all memories to the shared codes, so several devices/agents agree
 on what `a` means. Vault sync is off unless you pass `--sync-vault`.
@@ -213,12 +219,12 @@ on what `a` means. Vault sync is off unless you pass `--sync-vault`.
 
 | Variable | Meaning |
 |---|---|
-| `MARROW_DIR` | Data directory (default `~/.marrow`) |
-| `MARROW_FIREBASE_PROJECT` | Firestore project id (sync only) |
-| `MARROW_FIREBASE_UID` | Firebase user id (sync only) |
-| `MARROW_FIREBASE_TOKEN` | Firebase ID token (sync only) |
-| `MARROW_FIREBASE_API_KEY` | Firebase API key (sync only) |
-| `MARROW_FIREBASE_BASE_URL` | Override Firestore endpoint (e.g. an audited TLS proxy) |
+| `HEMOMNESIS_DIR` | Data directory (default `~/.hemomnesis`) |
+| `HEMOMNESIS_FIREBASE_PROJECT` | Firestore project id (sync only) |
+| `HEMOMNESIS_FIREBASE_UID` | Firebase user id (sync only) |
+| `HEMOMNESIS_FIREBASE_TOKEN` | Firebase ID token (sync only) |
+| `HEMOMNESIS_FIREBASE_API_KEY` | Firebase API key (sync only) |
+| `HEMOMNESIS_FIREBASE_BASE_URL` | Override Firestore endpoint (e.g. an audited TLS proxy) |
 
 Firestore rules isolating each user under `users/{uid}/…` are in
 [`firebase/firestore.rules`](firebase/firestore.rules):
@@ -230,21 +236,21 @@ Firestore rules isolating each user under `users/{uid}/…` are in
   file. Protect it with filesystem permissions; never commit it (`.gitignore`
   already excludes `*.db`).
 - Search results and decodings always show secrets redacted as `{{v:<id>}}`.
-  `vault_reveal` / `marrow vault-reveal` is the only way back, and agents
+  `vault_reveal` / `hemomnesis vault-reveal` is the only way back, and agents
   should call it only when the user explicitly needs the value used.
 - Offline by default: no network call runs unless you configure and invoke
   sync. Blood's TLS/crypto are unaudited; route sync through
-  `MARROW_FIREBASE_BASE_URL` with an audited proxy if that matters to you.
+  `HEMOMNESIS_FIREBASE_BASE_URL` with an audited proxy if that matters to you.
 
 ## Limitations
 
 - Blood is pre-alpha; syntax and stdlib signatures may change between
-  releases. Marrow targets Blood 0.0.27+.
+  releases. Hemomnesis targets Blood 0.0.27+.
 - Firebase sync is implemented and compiles, but has not been validated
   end-to-end against a live project yet. Treat it as experimental.
 - No semantic/synonym search, by design: exact + fuzzy over your own words.
 - Decoded text shows the normalized form (lowercase, accents folded,
-  stopwords removed) — Marrow stores meaning-bearing keywords, not prose.
+  stopwords removed) — Hemomnesis stores meaning-bearing keywords, not prose.
 - One writer at a time per data directory (SQLite). For many agents, prefer
   one directory per agent plus sync, or serialize writes.
 

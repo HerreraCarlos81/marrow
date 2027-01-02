@@ -1,8 +1,8 @@
 # Built binary
-/marrow
+/hemomnesis
 *.exe
 
-# Marrow data (never commit memories or vault)
+# Hemomnesis data (never commit memories or vault)
 /data/
 *.db
 *.db-journal

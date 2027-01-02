@@ -1,12 +1,18 @@
-# Marrow
+# Hemomnesis
 
 **Memória compacta e canônica para agentes de IA — escrita em [Blood](https://github.com/anomalyco/blood).**
 
-O Marrow dá a qualquer agente uma memória persistente para salvar e buscar em
+O Hemomnesis dá a qualquer agente uma memória persistente para salvar e buscar em
 milissegundos, sem servidor, sem conta e sem chave de API. As memórias são
 comprimidas em códigos Base62 curtos; segredos (chaves de API, e-mails, URLs,
 UUIDs) são isolados automaticamente num banco-cofre separado e nunca entram
 no vocabulário pesquisável.
+
+O nome: *hemo* (sangue) + *anamnesis* — a resposta de memória amplificada
+na segunda exposição, quando o corpo lembra e reage mais forte. Escrito em
+Blood, o Hemomnesis dá aos agentes essa mesma recordação de segunda exposição.
+(Antes Marrow, renomeado em 2027-01-01 por colisão de nome com MCPs de
+memória existentes.)
 
 - **Um binário, zero serviços.** CLI + servidor MCP (JSON-RPC 2.0 via stdio).
 - **Payloads ~67% menores** em benchmark: cada palavra distinta vira um código
@@ -20,7 +26,7 @@ no vocabulário pesquisável.
 - **Domínio público.** [Unlicense](LICENSE) — faça fork, venda, embuta, sem
   restrições.
 
-> ⚠️ **Pré-alfa.** O Marrow é construído sobre a Blood, linguagem em pré-alfa
+> ⚠️ **Pré-alfa.** O Hemomnesis é construído sobre a Blood, linguagem em pré-alfa
 > inicial, sem garantia de compatibilidade antes da 1.0. Criptografia e TLS
 > da Blood não foram auditados — não dependa deles em produção. O sync
 > opcional com Firebase compila, mas ainda não foi exercitado de ponta a
@@ -35,9 +41,9 @@ Requisitos: Linux x86-64/arm64 ou macOS em Apple Silicon, Clang 16+.
 curl -fsSL https://blood-lang.org/install.sh | sh
 export PATH="$HOME/.blood/bin:$PATH"
 
-# 2. Clone e compile o Marrow
-git clone https://github.com/HerreraCarlos81/marrow.git
-cd marrow
+# 2. Clone e compile o Hemomnesis
+git clone https://github.com/HerreraCarlos81/hemomnesis.git
+cd hemomnesis
 ./install.sh
 ```
 
@@ -52,20 +58,20 @@ blood pkg lock && blood check && blood test && blood build --release
 Primeira memória:
 
 ```sh
-./marrow save "O agente prefere Blood com a chave sk-proj-1234567890" --ns teste
-./marrow search "blood"
-./marrow list --ns teste
-./marrow stats
+./hemomnesis save "O agente prefere Blood com a chave sk-proj-1234567890" --ns teste
+./hemomnesis search "blood"
+./hemomnesis list --ns teste
+./hemomnesis stats
 ```
 
 Stopwords são removidas, a chave vai para o cofre e o resto vira códigos
-Base62. Os dados ficam em `~/.marrow` (`memory.db` + `vault.db`); use
-`MARROW_DIR` para mudar.
+Base62. Os dados ficam em `~/.hemomnesis` (`memory.db` + `vault.db`); use
+`HEMOMNESIS_DIR` para mudar.
 
 ## Conecte seu agente (MCP)
 
-O Marrow fala MCP via stdio: `marrow mcp`. Todo agente com MCP usa o mesmo
-formato — comando, args `["mcp"]` e, opcionalmente, `MARROW_DIR`. Use
+O Hemomnesis fala MCP via stdio: `hemomnesis mcp`. Todo agente com MCP usa o mesmo
+formato — comando, args `["mcp"]` e, opcionalmente, `HEMOMNESIS_DIR`. Use
 caminhos absolutos (rode `./install.sh` e copie a saída). Ferramentas:
 `memory_save`, `memory_search`, `memory_list`, `memory_delete`,
 `memory_stats`, `vault_reveal`, `memory_sync`.
@@ -73,7 +79,7 @@ caminhos absolutos (rode `./install.sh` e copie a saída). Ferramentas:
 ### Claude Code
 
 ```sh
-claude mcp add marrow -- /caminho/absoluto/marrow mcp
+claude mcp add hemomnesis -- /caminho/absoluto/hemomnesis mcp
 ```
 
 Ou em `.mcp.json` na raiz do projeto:
@@ -81,10 +87,10 @@ Ou em `.mcp.json` na raiz do projeto:
 ```json
 {
   "mcpServers": {
-    "marrow": {
-      "command": "/caminho/absoluto/marrow",
+    "hemomnesis": {
+      "command": "/caminho/absoluto/hemomnesis",
       "args": ["mcp"],
-      "env": { "MARROW_DIR": "/caminho/absoluto/.marrow" }
+      "env": { "HEMOMNESIS_DIR": "/caminho/absoluto/.hemomnesis" }
     }
   }
 }
@@ -95,10 +101,10 @@ Ou em `.mcp.json` na raiz do projeto:
 Em `~/.codex/config.toml`:
 
 ```toml
-[mcp_servers.marrow]
-command = "/caminho/absoluto/marrow"
+[mcp_servers.hemomnesis]
+command = "/caminho/absoluto/hemomnesis"
 args = ["mcp"]
-env = { MARROW_DIR = "/caminho/absoluto/.marrow" }
+env = { HEMOMNESIS_DIR = "/caminho/absoluto/.hemomnesis" }
 ```
 
 ### OpenCode
@@ -109,10 +115,10 @@ Em `opencode.json`:
 {
   "$schema": "https://opencode.ai/config.json",
   "mcp": {
-    "marrow": {
+    "hemomnesis": {
       "type": "local",
-      "command": ["/caminho/absoluto/marrow", "mcp"],
-      "environment": { "MARROW_DIR": "/caminho/absoluto/.marrow" },
+      "command": ["/caminho/absoluto/hemomnesis", "mcp"],
+      "environment": { "HEMOMNESIS_DIR": "/caminho/absoluto/.hemomnesis" },
       "enabled": true
     }
   }
@@ -128,29 +134,29 @@ formato genérico; o VS Code usa os mesmos campos sob `"servers"` em
 ```json
 {
   "mcpServers": {
-    "marrow": {
-      "command": "/caminho/absoluto/marrow",
+    "hemomnesis": {
+      "command": "/caminho/absoluto/hemomnesis",
       "args": ["mcp"],
-      "env": { "MARROW_DIR": "/caminho/absoluto/.marrow" }
+      "env": { "HEMOMNESIS_DIR": "/caminho/absoluto/.hemomnesis" }
     }
   }
 }
 ```
 
-Compartilhar um `MARROW_DIR` entre agentes compartilha a memória (vale o
+Compartilhar um `HEMOMNESIS_DIR` entre agentes compartilha a memória (vale o
 locking do SQLite); um diretório por agente isola, e namespaces separam
 projetos dentro do mesmo banco.
 
 ### Sem MCP? Use a CLI
 
 ```sh
-marrow save "Carlos prefere etanol: mediu 11,8 km/l contra 12,5 gasolina" --ns global
-marrow search "etanol consumo"               # ranqueado, sem acento, com fuzzy
-marrow search "notebook orcameto"            # erro de digitação? o fuzzy acha
-marrow list --ns global --limit 20
-marrow delete m_xxxxxxxx
-marrow vault-reveal '{{v:a_xxxxxxxx}}'       # só quando precisar do segredo
-marrow stats
+hemomnesis save "Carlos prefere etanol: mediu 11,8 km/l contra 12,5 gasolina" --ns global
+hemomnesis search "etanol consumo"               # ranqueado, sem acento, com fuzzy
+hemomnesis search "notebook orcameto"            # erro de digitação? o fuzzy acha
+hemomnesis list --ns global --limit 20
+hemomnesis delete m_xxxxxxxx
+hemomnesis vault-reveal '{{v:a_xxxxxxxx}}'       # só quando precisar do segredo
+hemomnesis stats
 ```
 
 ## Como funciona
@@ -171,7 +177,7 @@ busque com as palavras da própria memória.
 **Armazenamento**: dois arquivos SQLite comuns (driver puro em Blood),
 `memory.db` e `vault.db`. Faça backup como qualquer arquivo.
 
-**Sync canônico (opcional)**: com Firebase configurado, `marrow sync`
+**Sync canônico (opcional)**: com Firebase configurado, `hemomnesis sync`
 reconcilia o vocabulário local com um dicionário canônico no Firestore e
 re-codifica todas as memórias, para vários dispositivos/agentes concordarem
 com o significado de cada código. Sync do cofre só com `--sync-vault`.
@@ -180,12 +186,12 @@ com o significado de cada código. Sync do cofre só com `--sync-vault`.
 
 | Variável | Significado |
 |---|---|
-| `MARROW_DIR` | Diretório de dados (padrão `~/.marrow`) |
-| `MARROW_FIREBASE_PROJECT` | Projeto Firestore (só sync) |
-| `MARROW_FIREBASE_UID` | ID do usuário Firebase (só sync) |
-| `MARROW_FIREBASE_TOKEN` | Token de ID Firebase (só sync) |
-| `MARROW_FIREBASE_API_KEY` | Chave de API Firebase (só sync) |
-| `MARROW_FIREBASE_BASE_URL` | Endpoint Firestore alternativo (ex.: proxy TLS auditado) |
+| `HEMOMNESIS_DIR` | Diretório de dados (padrão `~/.hemomnesis`) |
+| `HEMOMNESIS_FIREBASE_PROJECT` | Projeto Firestore (só sync) |
+| `HEMOMNESIS_FIREBASE_UID` | ID do usuário Firebase (só sync) |
+| `HEMOMNESIS_FIREBASE_TOKEN` | Token de ID Firebase (só sync) |
+| `HEMOMNESIS_FIREBASE_API_KEY` | Chave de API Firebase (só sync) |
+| `HEMOMNESIS_FIREBASE_BASE_URL` | Endpoint Firestore alternativo (ex.: proxy TLS auditado) |
 
 Regras do Firestore isolando cada usuário em `users/{uid}/…` estão em
 [`firebase/firestore.rules`](firebase/firestore.rules).
@@ -202,13 +208,13 @@ Regras do Firestore isolando cada usuário em `users/{uid}/…` estão em
 
 ## Limitações
 
-- Blood é pré-alfa; sintaxe e assinaturas podem mudar. Marrow mira Blood
+- Blood é pré-alfa; sintaxe e assinaturas podem mudar. Hemomnesis mira Blood
   0.0.27+.
 - Sync Firebase implementado e compilando, mas não validado de ponta a ponta.
   Trate como experimental.
 - Sem busca semântica/sinônimos, por desenho: exact + fuzzy nas suas palavras.
 - O texto decodificado mostra a forma normalizada (minúsculas, sem acentos,
-  sem stopwords) — o Marrow guarda palavras-chave, não prosa.
+  sem stopwords) — o Hemomnesis guarda palavras-chave, não prosa.
 - Um escritor por vez por diretório de dados (SQLite).
 
 ## Para agentes compilando do zero

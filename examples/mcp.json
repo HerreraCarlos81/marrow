@@ -1,12 +1,12 @@
 {
     "mcpServers": {
-        "marrow": {
+        "hemomnesis": {
             "args": [
                 "mcp"
             ],
-            "command": "/absolute/path/to/marrow",
+            "command": "/absolute/path/to/hemomnesis",
             "env": {
-                "MARROW_DIR": "/absolute/path/to/.marrow"
+                "HEMOMNESIS_DIR": "/absolute/path/to/.hemomnesis"
             }
         }
     }

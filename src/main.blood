@@ -1,8 +1,8 @@
-namespace marrow
+namespace hemomnesis
 
-/// Declarative CLI for Marrow (marrow mcp, marrow save, marrow search, ...).
+/// Declarative CLI for Hemomnesis (hemomnesis mcp, hemomnesis save, hemomnesis search, ...).
 @derive(cli.Command)
-@cli.Command(name: "marrow", about: "Compact Base62 memory for AI agents, written in Blood.")
+@cli.Command(name: "hemomnesis", about: "Compact Base62 memory for AI agents, written in Blood.")
 pub enum Command {
 /// Start the MCP server (JSON-RPC 2.0 over stdio) for Claude Code, OpenCode, Cursor, etc.
 Mcp,
@@ -59,17 +59,17 @@ sync_vault: bool = false,
 },
 }
 
-priv fn load_config() -> marrow.types.Config needs { std.sys.Env } {
+priv fn load_config() -> hemomnesis.types.Config needs { std.sys.Env } {
 let home = std.sys.Env.var("HOME") ?? "."
-let data_dir = std.sys.Env.var("MARROW_DIR") ?? "${home}/.marrow"
-marrow.types.Config {
+let data_dir = std.sys.Env.var("HEMOMNESIS_DIR") ?? "${home}/.hemomnesis"
+hemomnesis.types.Config {
 data_dir: data_dir.clone(),
 memory_db_path: "${data_dir}/memory.db",
 vault_db_path: "${data_dir}/vault.db",
-firebase_project: std.sys.Env.var("MARROW_FIREBASE_PROJECT"),
-firebase_api_key: std.sys.Env.var("MARROW_FIREBASE_API_KEY"),
-firebase_token: std.sys.Env.var("MARROW_FIREBASE_TOKEN"),
-firebase_uid: std.sys.Env.var("MARROW_FIREBASE_UID"),
+firebase_project: std.sys.Env.var("HEMOMNESIS_FIREBASE_PROJECT"),
+firebase_api_key: std.sys.Env.var("HEMOMNESIS_FIREBASE_API_KEY"),
+firebase_token: std.sys.Env.var("HEMOMNESIS_FIREBASE_TOKEN"),
+firebase_uid: std.sys.Env.var("HEMOMNESIS_FIREBASE_UID"),
 }
 }
 
@@ -78,23 +78,23 @@ needs {
 std.sys.Stdio,
 std.sys.Clock,
 std.sys.Random,
-marrow.store.MemoryStore,
-marrow.store.VaultStore,
-marrow.sync.RemoteSync,
+hemomnesis.store.MemoryStore,
+hemomnesis.store.VaultStore,
+hemomnesis.sync.RemoteSync,
 }
 {
 try {
-marrow.store.MemoryStore.init()?
-marrow.store.VaultStore.init()?
+hemomnesis.store.MemoryStore.init()?
+hemomnesis.store.VaultStore.init()?
 
 match cmd {
 Command.Mcp => {
-marrow.mcp.serve_stdio()?
+hemomnesis.mcp.serve_stdio()?
 }
 Command.Save { text, ns, tags, keep_stopwords } => {
 let now = std.sys.Clock.wall().ns / 1000000
-let id = marrow.store.generate_memory_id(now)
-let saved = marrow.store.save(
+let id = hemomnesis.store.generate_memory_id(now)
+let saved = hemomnesis.store.save(
 text,
 ns ?? "default",
 tags ?? "",
@@ -108,7 +108,7 @@ std.sys.Stdio.write_out("  encoded: ${saved.encoded_bytes} bytes -> ${saved.enco
 std.sys.Stdio.write_out("  decoded: ${saved.text}\n")?
 }
 Command.Search { query, ns, limit } => {
-let hits = marrow.store.search(query, ns, limit)?
+let hits = hemomnesis.store.search(query, ns, limit)?
 if hits.len() == 0 {
 std.sys.Stdio.write_out("No matching memories.\n")?
 } else {
@@ -118,16 +118,16 @@ std.sys.Stdio.write_out("[${m.id}] (${m.r#namespace}, score ${m.score}) ${m.text
 }
 }
 Command.List { ns, limit } => {
-let vocab = marrow.store.MemoryStore.load_vocab()?
-let rows = marrow.store.MemoryStore.list_memories(ns, limit)?
+let vocab = hemomnesis.store.MemoryStore.load_vocab()?
+let rows = hemomnesis.store.MemoryStore.list_memories(ns, limit)?
 for m in rows {
-let text = marrow.codec.decode(m.encoded.clone(), vocab.clone())
+let text = hemomnesis.codec.decode(m.encoded.clone(), vocab.clone())
 let flag = if m.synced == 1 { "synced" } else { "local" }
 std.sys.Stdio.write_out("[${m.id}] (${m.r#namespace}, ${flag}) ${text}\n")?
 }
 }
 Command.Delete { id } => {
-if marrow.store.MemoryStore.delete_memory(id.clone())? {
+if hemomnesis.store.MemoryStore.delete_memory(id.clone())? {
 std.sys.Stdio.write_out("Deleted ${id}\n")?
 } else {
 std.sys.Stdio.eprintln("Memory not found: ${id}")
@@ -135,9 +135,9 @@ return 1
 }
 }
 Command.Stats => {
-let vc = marrow.store.VaultStore.count()?
-let s = marrow.store.MemoryStore.get_stats(vc)?
-std.sys.Stdio.write_out("Marrow Stats\n")?
+let vc = hemomnesis.store.VaultStore.count()?
+let s = hemomnesis.store.MemoryStore.get_stats(vc)?
+std.sys.Stdio.write_out("Hemomnesis Stats\n")?
 std.sys.Stdio.write_out("  memories          : ${s.memory_count} (${s.unsynced_count} unsynced)\n")?
 std.sys.Stdio.write_out("  vocabulary        : ${s.vocab_size} words (${s.uncanonical_vocab_count} pending canonical sync)\n")?
 std.sys.Stdio.write_out("  vault entries     : ${s.vault_count}\n")?
@@ -147,7 +147,7 @@ std.sys.Stdio.write_out("  vocab epoch       : ${s.vocab_epoch}\n")?
 Command.VaultReveal { ref_id } => {
 let clean1 = ref_id.strip_prefix("{{v:") ?? ref_id.clone()
 let clean = clean1.strip_suffix("}}") ?? clean1.clone()
-match marrow.store.VaultStore.get_entry(clean.clone())? {
+match hemomnesis.store.VaultStore.get_entry(clean.clone())? {
 .Some(e) => {
 std.sys.Stdio.write_out("[${e.kind}] ${e.value}\n")?
 }
@@ -158,7 +158,7 @@ return 1
 }
 }
 Command.Sync { sync_vault } => {
-let report = marrow.sync.reconcile_and_sync(sync_vault)?
+let report = hemomnesis.sync.reconcile_and_sync(sync_vault)?
 std.sys.Stdio.write_out("Firebase Sync Complete (epoch ${report.new_vocab_epoch})\n")?
 std.sys.Stdio.write_out("  remote vocab pulled      : ${report.remote_vocab_pulled}\n")?
 std.sys.Stdio.write_out("  new words allocated      : ${report.new_words_allocated}\n")?
@@ -172,15 +172,15 @@ std.sys.Stdio.write_out("  vault entries synced     : ${report.vault_entries_syn
 }
 0
 } catch {
-marrow.types.MarrowError.InvalidBase62 { input } => { std.sys.Stdio.eprintln("error: invalid base62: ${input}"); 1 },
-marrow.types.MarrowError.InvalidNamespace { input } => { std.sys.Stdio.eprintln("error: invalid namespace: ${input}"); 1 },
-marrow.types.MarrowError.NotFound { entity, id } => { std.sys.Stdio.eprintln("error: ${entity} not found: ${id}"); 1 },
-marrow.types.MarrowError.Storage { message } => { std.sys.Stdio.eprintln("error: ${message}"); 1 },
-marrow.types.MarrowError.Sync { message } => { std.sys.Stdio.eprintln("error: ${message}"); 1 },
-marrow.types.MarrowError.SyncConflict { message } => { std.sys.Stdio.eprintln("error: ${message}"); 1 },
-marrow.types.MarrowError.Serialization { message } => { std.sys.Stdio.eprintln("error: ${message}"); 1 },
-marrow.types.MarrowError.Config { message } => { std.sys.Stdio.eprintln("error: ${message}"); 1 },
-marrow.types.MarrowError.Io { message } => { std.sys.Stdio.eprintln("error: ${message}"); 1 },
+hemomnesis.types.HemomnesisError.InvalidBase62 { input } => { std.sys.Stdio.eprintln("error: invalid base62: ${input}"); 1 },
+hemomnesis.types.HemomnesisError.InvalidNamespace { input } => { std.sys.Stdio.eprintln("error: invalid namespace: ${input}"); 1 },
+hemomnesis.types.HemomnesisError.NotFound { entity, id } => { std.sys.Stdio.eprintln("error: ${entity} not found: ${id}"); 1 },
+hemomnesis.types.HemomnesisError.Storage { message } => { std.sys.Stdio.eprintln("error: ${message}"); 1 },
+hemomnesis.types.HemomnesisError.Sync { message } => { std.sys.Stdio.eprintln("error: ${message}"); 1 },
+hemomnesis.types.HemomnesisError.SyncConflict { message } => { std.sys.Stdio.eprintln("error: ${message}"); 1 },
+hemomnesis.types.HemomnesisError.Serialization { message } => { std.sys.Stdio.eprintln("error: ${message}"); 1 },
+hemomnesis.types.HemomnesisError.Config { message } => { std.sys.Stdio.eprintln("error: ${message}"); 1 },
+hemomnesis.types.HemomnesisError.Io { message } => { std.sys.Stdio.eprintln("error: ${message}"); 1 },
 std.sys.IoError { .. } => { std.sys.Stdio.eprintln("error: io"); 1 },
 std.Malformed { .. } => { std.sys.Stdio.eprintln("error: malformed input"); 1 },
 std.io.TooLong { .. } => { std.sys.Stdio.eprintln("error: input line too long"); 1 },
@@ -196,16 +196,16 @@ let cmd = try { cli.parse<Command>(std.os.args())? } catch { e => return cli.rep
 // Wire either Firebase online mode or offline Noop mode at compile-time boundary.
 match (cfg.firebase_project, cfg.firebase_token, cfg.firebase_uid) {
 (.Some(project_id), .Some(bearer_token), .Some(uid)) => {
-let fs_cfg = marrow.sync.FirestoreConfig {
+let fs_cfg = hemomnesis.sync.FirestoreConfig {
 project_id,
 uid,
 bearer_token,
-base_url: std.sys.Env.var("MARROW_FIREBASE_BASE_URL") ?? "https://firestore.googleapis.com",
+base_url: std.sys.Env.var("HEMOMNESIS_FIREBASE_BASE_URL") ?? "https://firestore.googleapis.com",
 }
 provide {
-marrow.store.MemoryStore.Sqlite(cfg.memory_db_path),
-marrow.store.VaultStore.Sqlite(cfg.vault_db_path),
-marrow.sync.RemoteSync.Firestore(fs_cfg),
+hemomnesis.store.MemoryStore.Sqlite(cfg.memory_db_path),
+hemomnesis.store.VaultStore.Sqlite(cfg.vault_db_path),
+hemomnesis.sync.RemoteSync.Firestore(fs_cfg),
 http.Client.Host,
 tls.Unaudited,
 } {
@@ -214,9 +214,9 @@ run_command(cmd)
 }
 _ => {
 provide {
-marrow.store.MemoryStore.Sqlite(cfg.memory_db_path),
-marrow.store.VaultStore.Sqlite(cfg.vault_db_path),
-marrow.sync.RemoteSync.Noop,
+hemomnesis.store.MemoryStore.Sqlite(cfg.memory_db_path),
+hemomnesis.store.VaultStore.Sqlite(cfg.vault_db_path),
+hemomnesis.sync.RemoteSync.Noop,
 } {
 run_command(cmd)
 }

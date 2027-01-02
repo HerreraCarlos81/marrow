@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Migrate a Marrow memory.db to accent-folded vocabulary.
+"""Migrate a Hemomnesis memory.db to accent-folded vocabulary.
 
-Mirrors marrow.codec.normalize_word (Blood): Latin diacritics fold to base
+Mirrors hemomnesis.codec.normalize_word (Blood): Latin diacritics fold to base
 letters (memória -> memoria), combining marks U+0300-U+036F are dropped,
 ASCII is lowercased. Existing vocab entries that fold to the same word are
 merged: the earliest-seq entry keeps its code, every other code is remapped

@@ -1,4 +1,4 @@
-namespace marrow.stopwords
+namespace hemomnesis.stopwords
 
 /// Returns true when word (already ASCII-lowercased and trimmed of outer punctuation)
 /// is a low-information filler word (stopword) in English or Portuguese.

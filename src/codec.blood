@@ -1,14 +1,14 @@
-namespace marrow.codec
+namespace hemomnesis.codec
 
-/// Output of encoding a single memory into Marrow's compact Base62 representation.
+/// Output of encoding a single memory into Hemomnesis's compact Base62 representation.
 pub struct EncodeOutput {
 /// Space-separated Base62 word codes and {{v:...}} vault placeholders.
 pub encoded: str,
 /// Brand-new vocabulary entries created while encoding this memory.
 /// Must be persisted to memory.db inside the same transaction as the memory.
-pub new_vocab: Vec<marrow.types.VocabEntry>,
+pub new_vocab: Vec<hemomnesis.types.VocabEntry>,
 /// Sensitive / non-convertible items extracted for vault.db.
-pub vault_entries: Vec<marrow.types.VaultEntry>,
+pub vault_entries: Vec<hemomnesis.types.VaultEntry>,
 }
 
 /// Normalizes a regular word into its dictionary key: outer punctuation
@@ -18,7 +18,7 @@ pub vault_entries: Vec<marrow.types.VaultEntry>,
 /// accented query matches unaccented text and vice versa. The decoded text
 /// therefore shows the folded form; the original accents are not preserved.
 pub fn normalize_word(raw: str) -> str {
-let trimmed = marrow.classifier.strip_outer_punct(raw)
+let trimmed = hemomnesis.classifier.strip_outer_punct(raw)
 std.text.ascii_lower_str(fold_accents(trimmed))
 }
 
@@ -90,17 +90,17 @@ if cont == 0x81 || cont == 0x82 { return "l" }
 /// after loading `vocab` so `seq` allocation is serialized with persistence.
 pub fn encode_sanitized(
 sanitized_text: str,
-mut vocab: marrow.types.VocabIndex,
+mut vocab: hemomnesis.types.VocabIndex,
 strip_stopwords: bool,
 is_canonical: bool,
 ) -> EncodeOutput {
 let codes: Vec<str> = []
-let new_vocab: Vec<marrow.types.VocabEntry> = []
+let new_vocab: Vec<hemomnesis.types.VocabEntry> = []
 let canonical_flag: i64 = if is_canonical { 1 } else { 0 }
 
 for tok in sanitized_text.split_whitespace() {
 // Vault placeholders are never looked up or inserted in the Base62 dictionary.
-if marrow.classifier.is_vault_placeholder(tok) {
+if hemomnesis.classifier.is_vault_placeholder(tok) {
 codes.push(tok.clone())
 continue
 }
@@ -109,7 +109,7 @@ let word = normalize_word(tok)
 if word.len() == 0 {
 continue
 }
-if strip_stopwords && marrow.stopwords.is_stopword(word.clone()) {
+if strip_stopwords && hemomnesis.stopwords.is_stopword(word.clone()) {
 continue
 }
 
@@ -118,15 +118,15 @@ match vocab.word_to_code.get_cloned(word.clone()) {
 codes.push(existing_code.clone())
 }
 .None => {
-while vocab.code_to_word.get_view(marrow.base62.encode_u64(vocab.next_seq.to_u64())) is .Some(_) {
+while vocab.code_to_word.get_view(hemomnesis.base62.encode_u64(vocab.next_seq.to_u64())) is .Some(_) {
 vocab.next_seq = vocab.next_seq + 1
 }
 let seq = vocab.next_seq
 vocab.next_seq = seq + 1
-let code = marrow.base62.encode_u64(seq.to_u64())
+let code = hemomnesis.base62.encode_u64(seq.to_u64())
 vocab.word_to_code.insert(word.clone(), code.clone())
 vocab.code_to_word.insert(code.clone(), word.clone())
-new_vocab.push(marrow.types.VocabEntry {
+new_vocab.push(hemomnesis.types.VocabEntry {
 code: code.clone(),
 word,
 seq,
@@ -144,7 +144,7 @@ vault_entries: [],
 }
 }
 
-/// Compresses raw_text using the 3-stage Marrow pipeline:
+/// Compresses raw_text using the 3-stage Hemomnesis pipeline:
 ///   1. Extract non-convertible/sensitive tokens -> {{v:<id>}} placeholders.
 ///   2. Normalize & optionally strip stopwords (EN + PT filler words).
 ///   3. Replace each remaining word with its shortest Base62 code, allocating a
@@ -156,12 +156,12 @@ vault_entries: [],
 /// prefix-tree rebalancing on every newly inserted word.
 pub fn encode(
 raw_text: str,
-mut vocab: marrow.types.VocabIndex,
+mut vocab: hemomnesis.types.VocabIndex,
 strip_stopwords: bool,
 is_canonical: bool,
 now_ts: i64,
 ) -> EncodeOutput {
-let extracted = marrow.classifier.extract_vault_items(raw_text, now_ts)
+let extracted = hemomnesis.classifier.extract_vault_items(raw_text, now_ts)
 let out = encode_sanitized(extracted.sanitized_text, mut vocab, strip_stopwords, is_canonical)
 EncodeOutput {
 encoded: out.encoded,
@@ -172,14 +172,14 @@ vault_entries: extracted.entries,
 
 /// Decodes a Base62-encoded memory back into readable words.
 /// Vault references ({{v:...}}) remain redacted by design.
-pub fn decode(encoded: str, vocab: marrow.types.VocabIndex) -> str {
+pub fn decode(encoded: str, vocab: hemomnesis.types.VocabIndex) -> str {
 if encoded.len() == 0 {
 return ""
 }
 
 let words: Vec<str> = []
 for tok in encoded.split_whitespace() {
-if marrow.classifier.is_vault_placeholder(tok) {
+if hemomnesis.classifier.is_vault_placeholder(tok) {
 words.push(tok.clone())
 } else {
 match vocab.code_to_word.get_cloned(tok.clone()) {
@@ -205,7 +205,7 @@ return ""
 
 let out: Vec<str> = []
 for tok in encoded.split_whitespace() {
-if marrow.classifier.is_vault_placeholder(tok) {
+if hemomnesis.classifier.is_vault_placeholder(tok) {
 out.push(tok.clone())
 } else {
 match remap.get_cloned(tok.clone()) {
@@ -238,14 +238,14 @@ score
 /// Used to search directly over encoded memories without decoding the whole database!
 /// Codes are deduplicated (first occurrence wins) so repeating a query word
 /// does not inflate the match score. Unknown words and stopwords are dropped.
-pub fn query_to_codes(query: str, vocab: marrow.types.VocabIndex) -> Vec<str> {
+pub fn query_to_codes(query: str, vocab: hemomnesis.types.VocabIndex) -> Vec<str> {
 let out: Vec<str> = []
 for tok in query.split_whitespace() {
-let code: Option<str> = if marrow.classifier.is_vault_placeholder(tok) {
+let code: Option<str> = if hemomnesis.classifier.is_vault_placeholder(tok) {
 .Some(tok.clone())
 } else {
 let word = normalize_word(tok)
-if word.len() == 0 || marrow.stopwords.is_stopword(word.clone()) {
+if word.len() == 0 || hemomnesis.stopwords.is_stopword(word.clone()) {
 .None
 } else {
 vocab.word_to_code.get_cloned(word)
@@ -340,13 +340,13 @@ prev[bb.len()]
 }
 
 /// Fuzzy expansion for a query term that does NOT exist in the vocabulary,
-/// replicating the bench-validated weights (marrow-bench RELATORIO-fuzzy.md):
+/// replicating the bench-validated weights (hemomnesis-bench RELATORIO-fuzzy.md):
 /// direct prefix (truncated query, odonto -> odontograma) 0.5; reverse
 /// prefix (observava -> observa) 0.5 x matched fraction, so a short common
 /// word cannot outrank the intended one; Levenshtein 1 = 0.4, distance 2 =
 /// 0.3 (only for terms longer than 5). Purely numeric terms and terms
 /// shorter than 3 never expand. At most 20 candidates, best first.
-priv fn fuzzy_candidates(term: str, vocab: marrow.types.VocabIndex) -> Vec<WeightedCode> {
+priv fn fuzzy_candidates(term: str, vocab: hemomnesis.types.VocabIndex) -> Vec<WeightedCode> {
 let out: Vec<WeightedCode> = []
 if is_all_digits(term.clone()) || term.len() < 3 {
 return out
@@ -491,11 +491,11 @@ out
 priv fn known_term_candidates(
 word: str,
 exact_code: str,
-vocab: marrow.types.VocabIndex,
+vocab: hemomnesis.types.VocabIndex,
 ) -> Vec<WeightedCode> {
 let candidates: Vec<WeightedCode> = [WeightedCode { code: exact_code.clone(), weight: 1.0 }]
 for variant in morphological_variants(word.clone()) {
-if variant == word || marrow.stopwords.is_stopword(variant.clone()) {
+if variant == word || hemomnesis.stopwords.is_stopword(variant.clone()) {
 continue
 }
 if vocab.word_to_code.get_cloned(variant) is .Some(var_code) {
@@ -520,11 +520,11 @@ candidates
 /// expand fuzzy over the vocabulary at 0.5/0.4/0.3 (fuzzy-always, no
 /// result-count threshold). Stopwords are dropped, repeated terms count once,
 /// and a term with no exact or fuzzy candidate contributes nothing and is omitted.
-pub fn query_terms(query: str, vocab: marrow.types.VocabIndex) -> Vec<QueryTerm> {
+pub fn query_terms(query: str, vocab: hemomnesis.types.VocabIndex) -> Vec<QueryTerm> {
 let terms: Vec<QueryTerm> = []
 let seen: Vec<str> = []
 for tok in query.split_whitespace() {
-if marrow.classifier.is_vault_placeholder(tok) {
+if hemomnesis.classifier.is_vault_placeholder(tok) {
 let dup = false
 for s in seen {
 if s == tok {
@@ -539,7 +539,7 @@ terms.push(QueryTerm { candidates: [WeightedCode { code: tok.clone(), weight: 1.
 continue
 }
 let word = normalize_word(tok)
-if word.len() == 0 || marrow.stopwords.is_stopword(word.clone()) {
+if word.len() == 0 || hemomnesis.stopwords.is_stopword(word.clone()) {
 continue
 }
 let dup = false
@@ -588,7 +588,7 @@ score
 }
 
 test "encode strips stopwords, isolates vault, and decodes cleanly" {
-let vocab = marrow.types.VocabIndex.empty()
+let vocab = hemomnesis.types.VocabIndex.empty()
 let res = encode(
 "The user prefers Blood for fast memory with key sk-test-1234567890",
 mut vocab,
@@ -606,7 +606,7 @@ assert !decoded.contains("sk-test-1234567890")
 }
 
 test "encode keeps negation and polarity so opposite facts get distinct codes" {
-let vocab = marrow.types.VocabIndex.empty()
+let vocab = hemomnesis.types.VocabIndex.empty()
 let neg = encode("deploy sem cache, flag off", mut vocab, true, false, 100)
 let pos = encode("deploy com cache, flag on", mut vocab, true, false, 101)
 assert decode(neg.encoded.clone(), vocab.clone()) == "deploy sem cache flag off"
@@ -627,7 +627,7 @@ assert match_score(neg.encoded.clone(), pos_codes) == 0
 }
 
 test "search query with negation ranks the negated fact first" {
-let vocab = marrow.types.VocabIndex.empty()
+let vocab = hemomnesis.types.VocabIndex.empty()
 let neg = encode("deploy sem cache, flag off", mut vocab, true, false, 100)
 let pos = encode("deploy com cache, flag on", mut vocab, true, false, 101)
 let terms = query_terms("sem cache off", vocab.clone())
@@ -643,7 +643,7 @@ assert weighted_match_score(pos.encoded.clone(), terms2.clone()) > weighted_matc
 }
 
 test "reencode preserves exact meaning under canonical remapping" {
-let local_vocab = marrow.types.VocabIndex.empty()
+let local_vocab = hemomnesis.types.VocabIndex.empty()
 let res = encode("blood memory fast", mut local_vocab, true, false, 100)
 // Local: blood="0", memory="1", fast="2"
 assert res.encoded == "0 1 2"
@@ -657,7 +657,7 @@ remap.insert("2", "10")
 let canonical_encoded = reencode(res.encoded, remap)
 assert canonical_encoded == "z 4 10"
 
-let canonical_vocab = marrow.types.VocabIndex.empty()
+let canonical_vocab = hemomnesis.types.VocabIndex.empty()
 canonical_vocab.code_to_word.insert("z", "blood")
 canonical_vocab.code_to_word.insert("4", "memory")
 canonical_vocab.code_to_word.insert("10", "fast")
@@ -684,7 +684,7 @@ assert normalize_word("(Memória),") == "memoria"
 }
 
 test "accented and unaccented forms share one vocabulary code" {
-let vocab = marrow.types.VocabIndex.empty()
+let vocab = hemomnesis.types.VocabIndex.empty()
 let res = encode("A memória afetiva guarda a memoria antiga", mut vocab, true, false, 100)
 // memória/memoria collapse to a single vocab entry and a single code.
 let codes = query_to_codes("MEMÓRIA memoria memória", vocab.clone())
@@ -696,7 +696,7 @@ assert !decoded.contains("memória")
 }
 
 test "query_to_codes deduplicates repeated query words" {
-let vocab = marrow.types.VocabIndex.empty()
+let vocab = hemomnesis.types.VocabIndex.empty()
 let _ = encode("blood memory fast", mut vocab, true, false, 100)
 let codes = query_to_codes("blood blood memory blood", vocab)
 assert codes.len() == 2
@@ -711,7 +711,7 @@ assert match_score("{{v:k1}} 5", ["{{v:k1}}"]) == 1
 }
 
 test "fuzzy expansion finds typo distance 1 and 2 at reduced weight" {
-let vocab = marrow.types.VocabIndex.empty()
+let vocab = hemomnesis.types.VocabIndex.empty()
 let res = encode("notebook orcamento quilombola", mut vocab, true, false, 100)
 // notebok -> notebook (distance 1) weighs 0.4; notbok -> notebook (2) 0.3.
 let t1 = query_terms("notebok", vocab.clone())
@@ -725,7 +725,7 @@ assert weighted_match_score(res.encoded.clone(), t3) == 0.4
 }
 
 test "fuzzy direct prefix weighs 0.5 and beats shorter common word" {
-let vocab = marrow.types.VocabIndex.empty()
+let vocab = hemomnesis.types.VocabIndex.empty()
 let res = encode("notebook note odontograma", mut vocab, true, false, 100)
 // odonto -> odontograma direct prefix.
 let t = query_terms("odonto", vocab.clone())
@@ -737,7 +737,7 @@ assert weighted_match_score(codes[0], t2) == 0.5
 }
 
 test "known query term without morphological variant never expands fuzzy" {
-let vocab = marrow.types.VocabIndex.empty()
+let vocab = hemomnesis.types.VocabIndex.empty()
 let _ = encode("notebook note notebok notebookpro orcamento", mut vocab, true, false, 100)
 let terms = query_terms("notebook", vocab.clone())
 assert terms.len() == 1
@@ -758,7 +758,7 @@ assert orc_terms[0].candidates[0].weight == 1.0
 }
 
 test "known term expands notebook <-> notebooks at weight 0.7 with exact > plural" {
-let vocab = marrow.types.VocabIndex.empty()
+let vocab = hemomnesis.types.VocabIndex.empty()
 let mem_sg = encode("notebook novo", mut vocab, true, false, 100)
 let mem_pl = encode("notebooks usados", mut vocab, true, false, 101)
 let mem_both = encode("notebook notebooks", mut vocab, true, false, 102)
@@ -785,7 +785,7 @@ assert p_exact_pl > p_singular
 }
 
 test "known term morphology covers PT memoria/memorias and PT/EN plural rules" {
-let vocab = marrow.types.VocabIndex.empty()
+let vocab = hemomnesis.types.VocabIndex.empty()
 let m_mem_sg = encode("memória afetiva", mut vocab, true, false, 100)
 let m_mem_pl = encode("memórias antigas", mut vocab, true, false, 101)
 let _ = encode("ação ações animal animais memory memories box boxes servidor servidores key keys", mut vocab, true, false, 102)
@@ -832,7 +832,7 @@ assert weighted_match_score(srv.clone(), query_terms("servidores", vocab.clone()
 }
 
 test "known term morphology guards short, numeric, and negation words against pollution" {
-let vocab = marrow.types.VocabIndex.empty()
+let vocab = hemomnesis.types.VocabIndex.empty()
 let _ = encode("2024 2024s on ons not notes nao noes antes ant mal mais pais pal", mut vocab, true, false, 100)
 
 assert query_terms("2024", vocab.clone())[0].candidates.len() == 1
@@ -859,7 +859,7 @@ assert weighted_match_score(pal, query_terms("pais", vocab.clone())) == 0.0
 }
 
 test "fuzzy weight ranks below exact and sums per term" {
-let vocab = marrow.types.VocabIndex.empty()
+let vocab = hemomnesis.types.VocabIndex.empty()
 let _ = encode("notebook orcamento", mut vocab, true, false, 100)
 let nb = query_to_codes("notebook", vocab.clone())
 let orc = query_to_codes("orcamento", vocab.clone())
@@ -872,7 +872,7 @@ assert weighted_match_score(orc[0], terms) == 0.4
 }
 
 test "unknown term without neighbor, numeric and short terms return no terms" {
-let vocab = marrow.types.VocabIndex.empty()
+let vocab = hemomnesis.types.VocabIndex.empty()
 let _ = encode("notebook 778899 garagem", mut vocab, true, false, 100)
 assert query_terms("xablauinexistente", vocab.clone()).len() == 0
 assert query_terms("77889", vocab.clone()).len() == 0
@@ -883,18 +883,18 @@ assert terms.len() == 1
 }
 
 test "inline code simple and spaced normalizes cleanly and stays searchable" {
-let vocab = marrow.types.VocabIndex.empty()
-let res = encode("Rode `cargo build` e `marrow` em `/home/user/projeto/src/main.blood`", mut vocab, true, false, 100)
+let vocab = hemomnesis.types.VocabIndex.empty()
+let res = encode("Rode `cargo build` e `hemomnesis` em `/home/user/projeto/src/main.blood`", mut vocab, true, false, 100)
 assert res.vault_entries.len() == 0
 let decoded = decode(res.encoded.clone(), vocab.clone())
 assert decoded.contains("cargo build")
-assert decoded.contains("marrow")
+assert decoded.contains("hemomnesis")
 assert decoded.contains("/home/user/projeto/src/main.blood")
 assert !decoded.contains("`")
 
 let t_cmd = query_terms("cargo build", vocab.clone())
 assert weighted_match_score(res.encoded.clone(), t_cmd) == 2.0
-let t_simple = query_terms("marrow", vocab.clone())
+let t_simple = query_terms("hemomnesis", vocab.clone())
 assert weighted_match_score(res.encoded.clone(), t_simple) == 1.0
 let t_path = query_terms("/home/user/projeto/src/main.blood", vocab)
 assert weighted_match_score(res.encoded, t_path) == 1.0

@@ -1,13 +1,13 @@
 ---
-name: marrow-memory
-description: Persistent, Base62-compressed memory for AI agents with an isolated secret vault, accent-insensitive ranked search and fuzzy fallback. Use whenever you need to remember user preferences, decisions, commands or project context across sessions via the Marrow MCP tools.
+name: hemomnesis-memory
+description: Persistent, Base62-compressed memory for AI agents with an isolated secret vault, accent-insensitive ranked search and fuzzy fallback. Use whenever you need to remember user preferences, decisions, commands or project context across sessions via the Hemomnesis MCP tools.
 ---
 
-# Marrow Memory Skill
+# Hemomnesis Memory Skill
 
-Marrow is a local memory store for agents: one binary, MCP over stdio
-(`marrow mcp`), data in `MARROW_DIR` (default `~/.marrow`). No account, no
-network, no API key. Repository: https://github.com/HerreraCarlos81/marrow
+Hemomnesis is a local memory store for agents: one binary, MCP over stdio
+(`hemomnesis mcp`), data in `HEMOMNESIS_DIR` (default `~/.hemomnesis`). No account, no
+network, no API key. Repository: https://github.com/HerreraCarlos81/hemomnesis
 
 ## Tools (via MCP)
 
@@ -35,14 +35,14 @@ network, no API key. Repository: https://github.com/HerreraCarlos81/marrow
 - Search with content words from the memory itself — synonyms do not match,
   but typos, prefixes, plurals and missing accents do.
 - Prefer searching before asking the user to repeat context.
-- Never save credentials on purpose; if one slips into content, Marrow vaults
+- Never save credentials on purpose; if one slips into content, Hemomnesis vaults
   it automatically, but treat `vault_reveal` as sensitive.
 
 ## CLI equivalent
 
 ```sh
-marrow save "..." --ns global
-marrow search "keywords"
-marrow list --ns global
-marrow stats
+hemomnesis save "..." --ns global
+hemomnesis search "keywords"
+hemomnesis list --ns global
+hemomnesis stats
 ```

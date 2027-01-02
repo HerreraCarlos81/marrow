@@ -7,7 +7,7 @@ service cloud.firestore {
 match /databases/{database}/documents {
 match /users/{userId} {
 // Canonical word -> Base62 code index (immutable once allocated to preserve bijection)
-match /marrow_vocab_words/{wordId} {
+match /hemomnesis_vocab_words/{wordId} {
 allow read: if request.auth != null && request.auth.uid == userId;
 allow create: if request.auth != null
 && request.auth.uid == userId
@@ -18,7 +18,7 @@ allow update, delete: if false;
 }
 
 // Canonical Base62 code -> word reverse index (immutable once allocated)
-match /marrow_vocab_codes/{codeId} {
+match /hemomnesis_vocab_codes/{codeId} {
 allow read: if request.auth != null && request.auth.uid == userId;
 allow create: if request.auth != null
 && request.auth.uid == userId
@@ -29,12 +29,12 @@ allow update, delete: if false;
 }
 
 // Compact, Base62-encoded memories
-match /marrow_memories/{memoryId} {
+match /hemomnesis_memories/{memoryId} {
 allow read, write: if request.auth != null && request.auth.uid == userId;
 }
 
 // Optional Vault (only written if the user explicitly passes --sync-vault)
-match /marrow_vault/{vaultId} {
+match /hemomnesis_vault/{vaultId} {
 allow read, write: if request.auth != null && request.auth.uid == userId;
 }
 }

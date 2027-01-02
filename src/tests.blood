@@ -1,4 +1,4 @@
-namespace marrow.tests
+namespace hemomnesis.tests
 
 /// Integration test proving that:
 ///   1. Two offline devices can independently allocate conflicting Base62 codes
@@ -13,17 +13,17 @@ namespace marrow.tests
 /// via Blood's provide layers — zero disk, zero network, zero flaky timers.
 @derive(Eq, Show)
 priv struct MockCloudState {
-pub vocab: Vec<marrow.types.VocabEntry>,
-pub memories: Vec<marrow.types.MemoryRecord>,
-pub vault: Vec<marrow.types.VaultEntry>,
+pub vocab: Vec<hemomnesis.types.VocabEntry>,
+pub memories: Vec<hemomnesis.types.MemoryRecord>,
+pub vault: Vec<hemomnesis.types.VaultEntry>,
 }
 
 test "vault isolation invariant: secrets never enter vocab or encoded payload" {
-let vocab = marrow.types.VocabIndex.empty()
+let vocab = hemomnesis.types.VocabIndex.empty()
 let secret = "sk-live-SuperSecretKey987654321"
 let email = "alice@example.org"
-let res = marrow.codec.encode(
-"User ${email} authenticated with ${secret} on project marrow",
+let res = hemomnesis.codec.encode(
+"User ${email} authenticated with ${secret} on project hemomnesis",
 mut vocab,
 true,
 false,
@@ -48,13 +48,13 @@ assert !res.encoded.contains(email)
 test "canonical vocabulary remapping converges conflicting offline codes" {
 // Simulate Device A's canonical dictionary already uploaded to Firebase:
 //   "blood" -> "0", "agent" -> "1"
-let canonical = marrow.types.VocabIndex.empty()
-let _ = marrow.codec.encode("blood agent", mut canonical, true, true, 10)
+let canonical = hemomnesis.types.VocabIndex.empty()
+let _ = hemomnesis.codec.encode("blood agent", mut canonical, true, true, 10)
 
 // Simulate Device B working completely offline with reversed word order:
 //   "agent" -> "0", "blood" -> "1", "fast" -> "2"
-let device_b = marrow.types.VocabIndex.empty()
-let mem_b = marrow.codec.encode("agent blood fast", mut device_b, true, false, 20)
+let device_b = hemomnesis.types.VocabIndex.empty()
+let mem_b = hemomnesis.codec.encode("agent blood fast", mut device_b, true, false, 20)
 assert mem_b.encoded == "0 1 2"
 
 // Firebase assigns new word "fast" -> "2", and remaps Device B's "0"->"1", "1"->"0".
@@ -62,26 +62,26 @@ let remap: Map<str, str> = Map.new()
 remap.insert("0", "1")
 remap.insert("1", "0")
 
-let reformulated = marrow.codec.reencode(mem_b.encoded, remap)
+let reformulated = hemomnesis.codec.reencode(mem_b.encoded, remap)
 assert reformulated == "1 0 2"
 
 // Add "fast" -> "2" to canonical vocab and verify Device A reads Device B's exact words.
 canonical.code_to_word.insert("2", "fast")
 canonical.word_to_code.insert("fast", "2")
-assert marrow.codec.decode(reformulated, canonical) == "agent blood fast"
+assert hemomnesis.codec.decode(reformulated, canonical) == "agent blood fast"
 }
 
 test "mcp memory json omits internal encoding fields and keeps essential fields" {
-let vocab = marrow.types.VocabIndex.empty()
-let res = marrow.codec.encode(
+let vocab = hemomnesis.types.VocabIndex.empty()
+let res = hemomnesis.codec.encode(
 "User alice@example.org prefers blood",
 mut vocab,
 true,
 false,
 1700000000,
 )
-let decoded_text = marrow.codec.decode(res.encoded.clone(), vocab)
-let full = marrow.types.DecodedMemory {
+let decoded_text = hemomnesis.codec.decode(res.encoded.clone(), vocab)
+let full = hemomnesis.types.DecodedMemory {
 id: "m_1",
 r#namespace: "work",
 tags: "pref",
@@ -94,7 +94,7 @@ updated_at: 1700000000,
 score: 1.0,
 }
 
-let mcp_mem = marrow.types.McpMemory.from_decoded(full.clone())
+let mcp_mem = hemomnesis.types.McpMemory.from_decoded(full.clone())
 let json_str = std.json.encode(mcp_mem)
 let parsed = std.json.Value.parse(json_str.clone())?
 
@@ -158,21 +158,21 @@ email: str,
 count: i64,
 same_ts: i64,
 barrier: std.sync.Barrier,
-) -> Result<Vec<marrow.types.DecodedMemory>, marrow.types.MarrowError>
+) -> Result<Vec<hemomnesis.types.DecodedMemory>, hemomnesis.types.HemomnesisError>
 needs { std.sys.Clock, std.sys.Fs, std.sys.Random }
 {
 let _ = barrier.wait()
 try {
 provide {
-marrow.store.MemoryStore.Sqlite(mem_path),
-marrow.store.VaultStore.Sqlite(vault_path),
+hemomnesis.store.MemoryStore.Sqlite(mem_path),
+hemomnesis.store.VaultStore.Sqlite(vault_path),
 } {
-let saved: Vec<marrow.types.DecodedMemory> = []
+let saved: Vec<hemomnesis.types.DecodedMemory> = []
 let i: i64 = 0
 while i < count {
-let id = marrow.store.generate_memory_id(same_ts)
+let id = hemomnesis.store.generate_memory_id(same_ts)
 let content = "${prefix} sharedterm common${i} ${unique_prefix}${i} ${email}"
-let m = marrow.store.save(content, "default", "", true, id, same_ts)?
+let m = hemomnesis.store.save(content, "default", "", true, id, same_ts)?
 saved.push(m)
 i = i + 1
 }
@@ -184,11 +184,11 @@ saved
 test "rapid saves at identical timestamp produce unique m_ IDs with zero overwrite" {
 provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
 provide {
-marrow.store.MemoryStore.Sqlite("/rapid_memory.db"),
-marrow.store.VaultStore.Sqlite("/rapid_vault.db"),
+hemomnesis.store.MemoryStore.Sqlite("/rapid_memory.db"),
+hemomnesis.store.VaultStore.Sqlite("/rapid_vault.db"),
 } {
-marrow.store.MemoryStore.init()?
-marrow.store.VaultStore.init()?
+hemomnesis.store.MemoryStore.init()?
+hemomnesis.store.VaultStore.init()?
 
 let same_ts: i64 = 1_767_222_685_000
 let count: i64 = 50
@@ -197,12 +197,12 @@ let seen: Map<str, bool> = Map.new()
 
 let i: i64 = 0
 while i < count {
-let id = marrow.store.generate_memory_id(same_ts)
+let id = hemomnesis.store.generate_memory_id(same_ts)
 assert id.starts_with("m_")
 assert !(seen.get_cloned(id.clone()) is .Some(_))
 seen.insert(id.clone(), true)
 
-let saved = marrow.store.save(
+let saved = hemomnesis.store.save(
 "rapid${i} sharedalpha payload${i}",
 "default",
 "",
@@ -215,17 +215,17 @@ ids.push(id)
 i = i + 1
 }
 
-let all = marrow.store.MemoryStore.list_memories(.None, 100)?
+let all = hemomnesis.store.MemoryStore.list_memories(.None, 100)?
 assert all.len() == count.to_u64()
 
-let vocab = marrow.store.MemoryStore.load_vocab()?
+let vocab = hemomnesis.store.MemoryStore.load_vocab()?
 let j: i64 = 0
 while j < count {
 let id = ids[j.to_u64()].clone()
-let rec = marrow.store.MemoryStore.get_memory(id)?
+let rec = hemomnesis.store.MemoryStore.get_memory(id)?
 assert rec is .Some(_)
 if rec is .Some(m) {
-assert marrow.codec.decode(m.encoded, vocab.clone()) == "rapid${j} sharedalpha payload${j}"
+assert hemomnesis.codec.decode(m.encoded, vocab.clone()) == "rapid${j} sharedalpha payload${j}"
 }
 j = j + 1
 }
@@ -236,28 +236,28 @@ j = j + 1
 test "duplicate memory id refuses overwrite and rolls back orphan vocab" {
 provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
 provide {
-marrow.store.MemoryStore.Sqlite("/dup_memory.db"),
-marrow.store.VaultStore.Sqlite("/dup_vault.db"),
+hemomnesis.store.MemoryStore.Sqlite("/dup_memory.db"),
+hemomnesis.store.VaultStore.Sqlite("/dup_vault.db"),
 } {
-marrow.store.MemoryStore.init()?
-marrow.store.VaultStore.init()?
+hemomnesis.store.MemoryStore.init()?
+hemomnesis.store.VaultStore.init()?
 
 let fixed_id = "m_fixed_collision_id"
-let _ = marrow.store.save("firstword keptword", "default", "", true, fixed_id.clone(), 1000)?
+let _ = hemomnesis.store.save("firstword keptword", "default", "", true, fixed_id.clone(), 1000)?
 
 let second = try {
-marrow.store.save("secondword orphanword", "default", "", true, fixed_id.clone(), 1000)?
+hemomnesis.store.save("secondword orphanword", "default", "", true, fixed_id.clone(), 1000)?
 }
 assert second.is_err()
 
-let all = marrow.store.MemoryStore.list_memories(.None, 10)?
+let all = hemomnesis.store.MemoryStore.list_memories(.None, 10)?
 assert all.len() == 1
 
-let vocab = marrow.store.MemoryStore.load_vocab()?
-let rec = marrow.store.MemoryStore.get_memory(fixed_id)?
+let vocab = hemomnesis.store.MemoryStore.load_vocab()?
+let rec = hemomnesis.store.MemoryStore.get_memory(fixed_id)?
 assert rec is .Some(_)
 if rec is .Some(m) {
-assert marrow.codec.decode(m.encoded, vocab.clone()) == "firstword keptword"
+assert hemomnesis.codec.decode(m.encoded, vocab.clone()) == "firstword keptword"
 }
 
 // Orphan words from the rolled-back duplicate save must not persist in vocab.
@@ -272,26 +272,26 @@ assert vocab.word_to_code.get_cloned("orphanword") is .None
 test "sqlite opens memory and vault databases with WAL and busy_timeout" {
 provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
 provide {
-marrow.store.MemoryStore.Sqlite("/wal_memory.db"),
-marrow.store.VaultStore.Sqlite("/wal_vault.db"),
+hemomnesis.store.MemoryStore.Sqlite("/wal_memory.db"),
+hemomnesis.store.VaultStore.Sqlite("/wal_vault.db"),
 } {
-marrow.store.MemoryStore.init()?
-marrow.store.VaultStore.init()?
+hemomnesis.store.MemoryStore.init()?
+hemomnesis.store.VaultStore.init()?
 }
 
-provide { sql.sqlite.Open("/wal_memory.db", busy_ms: marrow.store.SQLITE_BUSY_TIMEOUT_MS) } {
+provide { sql.sqlite.Open("/wal_memory.db", busy_ms: hemomnesis.store.SQLITE_BUSY_TIMEOUT_MS) } {
 assert sql.sqlite.Sqlite.pragma_str("journal_mode")? == "wal"
 assert sql.sqlite.Sqlite.pragma_i64("busy_timeout")? == 5_000
 }
 
-provide { sql.sqlite.Open("/wal_vault.db", busy_ms: marrow.store.SQLITE_BUSY_TIMEOUT_MS) } {
+provide { sql.sqlite.Open("/wal_vault.db", busy_ms: hemomnesis.store.SQLITE_BUSY_TIMEOUT_MS) } {
 assert sql.sqlite.Sqlite.pragma_str("journal_mode")? == "wal"
 assert sql.sqlite.Sqlite.pragma_i64("busy_timeout")? == 5_000
 }
 
 // Existing pre-fix database in rollback (DELETE) journal mode upgrades cleanly
 // to WAL and remains readable without format breakage.
-provide { sql.sqlite.Open("/legacy_memory.db", busy_ms: marrow.store.SQLITE_BUSY_TIMEOUT_MS) } {
+provide { sql.sqlite.Open("/legacy_memory.db", busy_ms: hemomnesis.store.SQLITE_BUSY_TIMEOUT_MS) } {
 sql.sqlite.Sqlite.pragma_exec("journal_mode = DELETE")?
 sql.exec_script(r#"
 CREATE TABLE vocab (code TEXT PRIMARY KEY, word TEXT UNIQUE NOT NULL, seq INTEGER UNIQUE NOT NULL, is_canonical INTEGER NOT NULL DEFAULT 0);
@@ -305,28 +305,28 @@ assert sql.sqlite.Sqlite.pragma_str("journal_mode")? == "delete"
 }
 
 provide {
-marrow.store.MemoryStore.Sqlite("/legacy_memory.db"),
-marrow.store.VaultStore.Sqlite("/legacy_vault.db"),
+hemomnesis.store.MemoryStore.Sqlite("/legacy_memory.db"),
+hemomnesis.store.VaultStore.Sqlite("/legacy_vault.db"),
 } {
-marrow.store.MemoryStore.init()?
-marrow.store.VaultStore.init()?
-let new_id = marrow.store.generate_memory_id(200)
-let _ = marrow.store.save("legacyword freshword", "default", "", true, new_id.clone(), 200)?
+hemomnesis.store.MemoryStore.init()?
+hemomnesis.store.VaultStore.init()?
+let new_id = hemomnesis.store.generate_memory_id(200)
+let _ = hemomnesis.store.save("legacyword freshword", "default", "", true, new_id.clone(), 200)?
 
-let vocab = marrow.store.MemoryStore.load_vocab()?
-let old_rec = marrow.store.MemoryStore.get_memory("m_legacy1")?
+let vocab = hemomnesis.store.MemoryStore.load_vocab()?
+let old_rec = hemomnesis.store.MemoryStore.get_memory("m_legacy1")?
 assert old_rec is .Some(_)
 if old_rec is .Some(m) {
-assert marrow.codec.decode(m.encoded, vocab.clone()) == "legacyword"
+assert hemomnesis.codec.decode(m.encoded, vocab.clone()) == "legacyword"
 }
-let new_rec = marrow.store.MemoryStore.get_memory(new_id)?
+let new_rec = hemomnesis.store.MemoryStore.get_memory(new_id)?
 assert new_rec is .Some(_)
 if new_rec is .Some(m) {
-assert marrow.codec.decode(m.encoded, vocab.clone()) == "legacyword freshword"
+assert hemomnesis.codec.decode(m.encoded, vocab.clone()) == "legacyword freshword"
 }
 }
 
-provide { sql.sqlite.Open("/legacy_memory.db", busy_ms: marrow.store.SQLITE_BUSY_TIMEOUT_MS) } {
+provide { sql.sqlite.Open("/legacy_memory.db", busy_ms: hemomnesis.store.SQLITE_BUSY_TIMEOUT_MS) } {
 assert sql.sqlite.Sqlite.pragma_str("journal_mode")? == "wal"
 assert sql.sqlite.Sqlite.pragma_i64("busy_timeout")? == 5_000
 }
@@ -348,16 +348,16 @@ let same_ts: i64 = 1_767_222_685_000
 let per_worker: i64 = 20
 
 provide {
-marrow.store.MemoryStore.Sqlite(mem_path.clone()),
-marrow.store.VaultStore.Sqlite(vault_path.clone()),
+hemomnesis.store.MemoryStore.Sqlite(mem_path.clone()),
+hemomnesis.store.VaultStore.Sqlite(vault_path.clone()),
 } {
-marrow.store.MemoryStore.init()?
-marrow.store.VaultStore.init()?
+hemomnesis.store.MemoryStore.init()?
+hemomnesis.store.VaultStore.init()?
 }
 
 let start = std.sync.Barrier.new(2)
-let out0: Result<Vec<marrow.types.DecodedMemory>, marrow.types.MarrowError> = .Err(marrow.types.MarrowError.Storage { message: "not run" })
-let out1: Result<Vec<marrow.types.DecodedMemory>, marrow.types.MarrowError> = .Err(marrow.types.MarrowError.Storage { message: "not run" })
+let out0: Result<Vec<hemomnesis.types.DecodedMemory>, hemomnesis.types.HemomnesisError> = .Err(hemomnesis.types.HemomnesisError.Storage { message: "not run" })
+let out1: Result<Vec<hemomnesis.types.DecodedMemory>, hemomnesis.types.HemomnesisError> = .Err(hemomnesis.types.HemomnesisError.Storage { message: "not run" })
 
 scope {
 let t0 = fork {
@@ -386,22 +386,22 @@ start,
 }
 out0 = match std.tasks.Task.join(move t0) {
 .Ok(r) => r,
-.Err(_) => .Err(marrow.types.MarrowError.Storage { message: "worker 0 panicked" }),
+.Err(_) => .Err(hemomnesis.types.HemomnesisError.Storage { message: "worker 0 panicked" }),
 }
 out1 = match std.tasks.Task.join(move t1) {
 .Ok(r) => r,
-.Err(_) => .Err(marrow.types.MarrowError.Storage { message: "worker 1 panicked" }),
+.Err(_) => .Err(hemomnesis.types.HemomnesisError.Storage { message: "worker 1 panicked" }),
 }
 }
 
-let saved0: Vec<marrow.types.DecodedMemory> = match out0 {
+let saved0: Vec<hemomnesis.types.DecodedMemory> = match out0 {
 .Ok(v) => v,
 .Err(_) => {
 assert false
 []
 }
 }
-let saved1: Vec<marrow.types.DecodedMemory> = match out1 {
+let saved1: Vec<hemomnesis.types.DecodedMemory> = match out1 {
 .Ok(v) => v,
 .Err(_) => {
 assert false
@@ -412,10 +412,10 @@ assert saved0.len() == per_worker.to_u64()
 assert saved1.len() == per_worker.to_u64()
 
 provide {
-marrow.store.MemoryStore.Sqlite(mem_path),
-marrow.store.VaultStore.Sqlite(vault_path),
+hemomnesis.store.MemoryStore.Sqlite(mem_path),
+hemomnesis.store.VaultStore.Sqlite(vault_path),
 } {
-let all_memories = marrow.store.MemoryStore.list_memories(.None, 200)?
+let all_memories = hemomnesis.store.MemoryStore.list_memories(.None, 200)?
 assert all_memories.len() == (per_worker * 2).to_u64()
 
 // Verify all IDs across both workers are strictly unique and use the m_ prefix.
@@ -427,13 +427,13 @@ seen_ids.insert(m.id.clone(), true)
 }
 
 // Verify vocab table has strictly unique, contiguous seqs and valid Base62 bijection.
-let vocab_rows = marrow.store.MemoryStore.list_vocab()?
+let vocab_rows = hemomnesis.store.MemoryStore.list_vocab()?
 let seen_words: Map<str, bool> = Map.new()
 let seen_codes: Map<str, bool> = Map.new()
 let expected_seq: i64 = 0
 for v in vocab_rows {
 assert v.seq == expected_seq
-assert v.code == marrow.base62.encode_u64(v.seq.to_u64())
+assert v.code == hemomnesis.base62.encode_u64(v.seq.to_u64())
 assert !(seen_words.get_cloned(v.word.clone()) is .Some(_))
 assert !(seen_codes.get_cloned(v.code.clone()) is .Some(_))
 seen_words.insert(v.word.clone(), true)
@@ -442,36 +442,36 @@ expected_seq = expected_seq + 1
 }
 
 // Verify every memory from both workers decodes back to its exact content without corruption.
-let vocab = marrow.store.MemoryStore.load_vocab()?
+let vocab = hemomnesis.store.MemoryStore.load_vocab()?
 let i: i64 = 0
 while i < per_worker {
 let id0 = saved0[i.to_u64()].id.clone()
-let rec0 = marrow.store.MemoryStore.get_memory(id0)?
+let rec0 = hemomnesis.store.MemoryStore.get_memory(id0)?
 assert rec0 is .Some(_)
 if rec0 is .Some(m) {
-let decoded = marrow.codec.decode(m.encoded, vocab.clone())
+let decoded = hemomnesis.codec.decode(m.encoded, vocab.clone())
 assert decoded.starts_with("workerzero sharedterm common${i} zunique${i} {{v:")
 }
 
 let id1 = saved1[i.to_u64()].id.clone()
-let rec1 = marrow.store.MemoryStore.get_memory(id1)?
+let rec1 = hemomnesis.store.MemoryStore.get_memory(id1)?
 assert rec1 is .Some(_)
 if rec1 is .Some(m) {
-let decoded = marrow.codec.decode(m.encoded, vocab.clone())
+let decoded = hemomnesis.codec.decode(m.encoded, vocab.clone())
 assert decoded.starts_with("workerone sharedterm common${i} ounique${i} {{v:")
 }
 i = i + 1
 }
 
-assert marrow.store.VaultStore.count()? == 2
+assert hemomnesis.store.VaultStore.count()? == 2
 }
 }
 }
 
 test "classifier bug 6 end-to-end: searchable non-secrets vs isolated real secrets" {
-let vocab = marrow.types.VocabIndex.empty()
-let mem = marrow.codec.encode(
-"Projeto em /home/user/projeto/src/main.blood e C:\\Users\\dev\\marrow\\main.blood no repo https://github.com/HerreraCarlos81/marrow classe OAuth2AuthenticationProvider rode `blood check` e `marrow`",
+let vocab = hemomnesis.types.VocabIndex.empty()
+let mem = hemomnesis.codec.encode(
+"Projeto em /home/user/projeto/src/main.blood e C:\\Users\\dev\\hemomnesis\\main.blood no repo https://github.com/HerreraCarlos81/hemomnesis classe OAuth2AuthenticationProvider rode `blood check` e `hemomnesis`",
 mut vocab,
 true,
 false,
@@ -479,27 +479,27 @@ false,
 )
 assert mem.vault_entries.len() == 0
 
-let q_unix = marrow.codec.query_terms("/home/user/projeto/src/main.blood", vocab.clone())
-assert marrow.codec.weighted_match_score(mem.encoded.clone(), q_unix) == 1.0
-let q_win = marrow.codec.query_terms("C:\\Users\\dev\\marrow\\main.blood", vocab.clone())
-assert marrow.codec.weighted_match_score(mem.encoded.clone(), q_win) == 1.0
-let q_url = marrow.codec.query_terms("https://github.com/HerreraCarlos81/marrow", vocab.clone())
-assert marrow.codec.weighted_match_score(mem.encoded.clone(), q_url) == 1.0
-let q_camel = marrow.codec.query_terms("OAuth2AuthenticationProvider", vocab.clone())
-assert marrow.codec.weighted_match_score(mem.encoded.clone(), q_camel) == 1.0
-let q_code = marrow.codec.query_terms("blood check marrow", vocab.clone())
-assert marrow.codec.weighted_match_score(mem.encoded.clone(), q_code) == 3.0
+let q_unix = hemomnesis.codec.query_terms("/home/user/projeto/src/main.blood", vocab.clone())
+assert hemomnesis.codec.weighted_match_score(mem.encoded.clone(), q_unix) == 1.0
+let q_win = hemomnesis.codec.query_terms("C:\\Users\\dev\\hemomnesis\\main.blood", vocab.clone())
+assert hemomnesis.codec.weighted_match_score(mem.encoded.clone(), q_win) == 1.0
+let q_url = hemomnesis.codec.query_terms("https://github.com/HerreraCarlos81/hemomnesis", vocab.clone())
+assert hemomnesis.codec.weighted_match_score(mem.encoded.clone(), q_url) == 1.0
+let q_camel = hemomnesis.codec.query_terms("OAuth2AuthenticationProvider", vocab.clone())
+assert hemomnesis.codec.weighted_match_score(mem.encoded.clone(), q_camel) == 1.0
+let q_code = hemomnesis.codec.query_terms("blood check hemomnesis", vocab.clone())
+assert hemomnesis.codec.weighted_match_score(mem.encoded.clone(), q_code) == 3.0
 
 // Real secrets and PII remain isolated in vault and never enter vocab or encoded text.
-let sec_mem = marrow.codec.encode(
-"Auth Bearer tok_live_987654321 key sk-proj-9f8e7d6c5b4a password=MyPass123 senha: MinhaSenha99 db https://user:pass@db.local/app api https://api.example.com/v1?token=qtok999 email dev@marrow.dev cpf 123.456.789-01 pem -----BEGIN PRIVATE KEY-----\nMIIESecretBody123\n-----END PRIVATE KEY-----",
+let sec_mem = hemomnesis.codec.encode(
+"Auth Bearer tok_live_987654321 key sk-proj-9f8e7d6c5b4a password=MyPass123 senha: MinhaSenha99 db https://user:pass@db.local/app api https://api.example.com/v1?token=qtok999 email dev@hemomnesis.dev cpf 123.456.789-01 pem -----BEGIN PRIVATE KEY-----\nMIIESecretBody123\n-----END PRIVATE KEY-----",
 mut vocab,
 true,
 false,
 101,
 )
 assert sec_mem.vault_entries.len() == 9
-let decoded = marrow.codec.decode(sec_mem.encoded.clone(), vocab.clone())
+let decoded = hemomnesis.codec.decode(sec_mem.encoded.clone(), vocab.clone())
 assert decoded.contains("bearer {{v:")
 assert decoded.contains("senha {{v:")
 for leaked in [
@@ -509,7 +509,7 @@ for leaked in [
 "minhasenha99",
 "user:pass",
 "qtok999",
-"dev@marrow.dev",
+"dev@hemomnesis.dev",
 "123.456.789-01",
 "miiesecretbody123",
 ] {
@@ -520,26 +520,26 @@ assert !v.word.contains(leaked)
 }
 }
 test "known term morphology: notebook <-> notebooks ranks exact above plural" {
-let vocab = marrow.types.VocabIndex.empty()
-let exact_mem = marrow.codec.encode("notebook comprado ontem", mut vocab, true, false, 100)
-let plural_mem = marrow.codec.encode("notebooks em promocao", mut vocab, true, false, 101)
-let unrelated_mem = marrow.codec.encode("note rapido notebok", mut vocab, true, false, 102)
+let vocab = hemomnesis.types.VocabIndex.empty()
+let exact_mem = hemomnesis.codec.encode("notebook comprado ontem", mut vocab, true, false, 100)
+let plural_mem = hemomnesis.codec.encode("notebooks em promocao", mut vocab, true, false, 101)
+let unrelated_mem = hemomnesis.codec.encode("note rapido notebok", mut vocab, true, false, 102)
 
 // Singular query finds both, ranking exact (1.0) above plural (0.7), without fuzzy pollution.
-let sg_terms = marrow.codec.query_terms("notebook", vocab.clone())
-let s_exact = marrow.codec.weighted_match_score(exact_mem.encoded.clone(), sg_terms.clone())
-let s_plural = marrow.codec.weighted_match_score(plural_mem.encoded.clone(), sg_terms.clone())
-let s_unrel = marrow.codec.weighted_match_score(unrelated_mem.encoded.clone(), sg_terms)
+let sg_terms = hemomnesis.codec.query_terms("notebook", vocab.clone())
+let s_exact = hemomnesis.codec.weighted_match_score(exact_mem.encoded.clone(), sg_terms.clone())
+let s_plural = hemomnesis.codec.weighted_match_score(plural_mem.encoded.clone(), sg_terms.clone())
+let s_unrel = hemomnesis.codec.weighted_match_score(unrelated_mem.encoded.clone(), sg_terms)
 assert s_exact == 1.0
 assert s_plural == 0.7
 assert s_exact > s_plural
 assert s_unrel == 0.0
 
 // Plural query finds both in reverse, ranking exact plural (1.0) above singular (0.7).
-let pl_terms = marrow.codec.query_terms("notebooks", vocab.clone())
-let p_exact = marrow.codec.weighted_match_score(plural_mem.encoded.clone(), pl_terms.clone())
-let p_singular = marrow.codec.weighted_match_score(exact_mem.encoded.clone(), pl_terms.clone())
-let p_unrel = marrow.codec.weighted_match_score(unrelated_mem.encoded.clone(), pl_terms)
+let pl_terms = hemomnesis.codec.query_terms("notebooks", vocab.clone())
+let p_exact = hemomnesis.codec.weighted_match_score(plural_mem.encoded.clone(), pl_terms.clone())
+let p_singular = hemomnesis.codec.weighted_match_score(exact_mem.encoded.clone(), pl_terms.clone())
+let p_unrel = hemomnesis.codec.weighted_match_score(unrelated_mem.encoded.clone(), pl_terms)
 assert p_exact == 1.0
 assert p_singular == 0.7
 assert p_exact > p_singular
@@ -547,31 +547,31 @@ assert p_unrel == 0.0
 }
 
 test "known term morphology: PT memoria/memorias and weight hierarchy exact > morph > fuzzy" {
-let vocab = marrow.types.VocabIndex.empty()
-let mem_sg = marrow.codec.encode("memória principal salva", mut vocab, true, false, 100)
-let mem_pl = marrow.codec.encode("memórias sincronizadas", mut vocab, true, false, 101)
-let mem_alone = marrow.codec.encode("orcamento aprovado", mut vocab, true, false, 102)
+let vocab = hemomnesis.types.VocabIndex.empty()
+let mem_sg = hemomnesis.codec.encode("memória principal salva", mut vocab, true, false, 100)
+let mem_pl = hemomnesis.codec.encode("memórias sincronizadas", mut vocab, true, false, 101)
+let mem_alone = hemomnesis.codec.encode("orcamento aprovado", mut vocab, true, false, 102)
 
 // PT singular <-> plural with accent folding.
-let q_sg = marrow.codec.query_terms("memoria", vocab.clone())
-let exact_score = marrow.codec.weighted_match_score(mem_sg.encoded.clone(), q_sg.clone())
-let morph_score = marrow.codec.weighted_match_score(mem_pl.encoded.clone(), q_sg)
+let q_sg = hemomnesis.codec.query_terms("memoria", vocab.clone())
+let exact_score = hemomnesis.codec.weighted_match_score(mem_sg.encoded.clone(), q_sg.clone())
+let morph_score = hemomnesis.codec.weighted_match_score(mem_pl.encoded.clone(), q_sg)
 assert exact_score == 1.0
 assert morph_score == 0.7
 
-let q_pl = marrow.codec.query_terms("memórias", vocab.clone())
-assert marrow.codec.weighted_match_score(mem_pl.encoded.clone(), q_pl.clone()) == 1.0
-assert marrow.codec.weighted_match_score(mem_sg.encoded.clone(), q_pl) == 0.7
+let q_pl = hemomnesis.codec.query_terms("memórias", vocab.clone())
+assert hemomnesis.codec.weighted_match_score(mem_pl.encoded.clone(), q_pl.clone()) == 1.0
+assert hemomnesis.codec.weighted_match_score(mem_sg.encoded.clone(), q_pl) == 0.7
 
 // Known term without variant in vocab does not expand.
-let q_alone = marrow.codec.query_terms("orcamento", vocab.clone())
+let q_alone = hemomnesis.codec.query_terms("orcamento", vocab.clone())
 assert q_alone.len() == 1
 assert q_alone[0].candidates.len() == 1
 assert q_alone[0].candidates[0].weight == 1.0
 
 // Unknown fuzzy remains unchanged (0.4 for distance-1 typo) and ranks below morph (0.7) and exact (1.0).
-let q_fuzzy = marrow.codec.query_terms("orcameto", vocab.clone())
-let fuzzy_score = marrow.codec.weighted_match_score(mem_alone.encoded, q_fuzzy)
+let q_fuzzy = hemomnesis.codec.query_terms("orcameto", vocab.clone())
+let fuzzy_score = hemomnesis.codec.weighted_match_score(mem_alone.encoded, q_fuzzy)
 assert fuzzy_score == 0.4
 assert exact_score > morph_score && morph_score > fuzzy_score
 }

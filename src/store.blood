@@ -1,11 +1,11 @@
-namespace marrow.store
+namespace hemomnesis.store
 
 /// Service boundary for memory.db (Base62 vocabulary + encoded memories + sync metadata).
 /// By keeping this a Blood service, tests can run in memory without touching disk.
 pub service MemoryStore {
-fn init() fails { marrow.types.MarrowError }
-fn load_vocab() -> marrow.types.VocabIndex fails { marrow.types.MarrowError }
-fn list_vocab() -> Vec<marrow.types.VocabEntry> fails { marrow.types.MarrowError }
+fn init() fails { hemomnesis.types.HemomnesisError }
+fn load_vocab() -> hemomnesis.types.VocabIndex fails { hemomnesis.types.HemomnesisError }
+fn list_vocab() -> Vec<hemomnesis.types.VocabEntry> fails { hemomnesis.types.HemomnesisError }
 fn save_memory(
 id: str,
 r#namespace: str,
@@ -14,34 +14,34 @@ sanitized_text: str,
 raw_bytes: i64,
 strip_stopwords: bool,
 now_ts: i64,
-) -> marrow.types.DecodedMemory fails { marrow.types.MarrowError }
-fn upsert_remote_memory(record: marrow.types.MemoryRecord) fails { marrow.types.MarrowError }
-fn mark_memories_synced(ids: Vec<str>) fails { marrow.types.MarrowError }
-fn get_memory(id: str) -> Option<marrow.types.MemoryRecord> fails { marrow.types.MarrowError }
-fn list_memories(ns: Option<str>, limit: i64) -> Vec<marrow.types.MemoryRecord> fails { marrow.types.MarrowError }
-fn list_unsynced_memories() -> Vec<marrow.types.MemoryRecord> fails { marrow.types.MarrowError }
-fn delete_memory(id: str) -> bool fails { marrow.types.MarrowError }
-fn get_vocab_epoch() -> i64 fails { marrow.types.MarrowError }
-fn get_stats(vault_count: i64) -> marrow.types.MemoryStats fails { marrow.types.MarrowError }
+) -> hemomnesis.types.DecodedMemory fails { hemomnesis.types.HemomnesisError }
+fn upsert_remote_memory(record: hemomnesis.types.MemoryRecord) fails { hemomnesis.types.HemomnesisError }
+fn mark_memories_synced(ids: Vec<str>) fails { hemomnesis.types.HemomnesisError }
+fn get_memory(id: str) -> Option<hemomnesis.types.MemoryRecord> fails { hemomnesis.types.HemomnesisError }
+fn list_memories(ns: Option<str>, limit: i64) -> Vec<hemomnesis.types.MemoryRecord> fails { hemomnesis.types.HemomnesisError }
+fn list_unsynced_memories() -> Vec<hemomnesis.types.MemoryRecord> fails { hemomnesis.types.HemomnesisError }
+fn delete_memory(id: str) -> bool fails { hemomnesis.types.HemomnesisError }
+fn get_vocab_epoch() -> i64 fails { hemomnesis.types.HemomnesisError }
+fn get_stats(vault_count: i64) -> hemomnesis.types.MemoryStats fails { hemomnesis.types.HemomnesisError }
 
 /// Atomically replaces the local vocabulary with the canonical Firebase vocabulary
 /// and re-encodes ALL local memories using remap (local_code -> canonical_code).
 /// Returns the number of local memories whose encoded payload was rewritten.
 fn reencode_all(
-canonical_vocab: Vec<marrow.types.VocabEntry>,
+canonical_vocab: Vec<hemomnesis.types.VocabEntry>,
 remap: Map<str, str>,
 new_epoch: i64,
-) -> i64 fails { marrow.types.MarrowError }
+) -> i64 fails { hemomnesis.types.HemomnesisError }
 }
 
 /// Separate service boundary for vault.db (emails, API keys, URLs, secrets, complex data).
 /// Physically separated from memory.db so backups or syncs of memories never expose secrets.
 pub service VaultStore {
-fn init() fails { marrow.types.MarrowError }
-fn put_entries(entries: Vec<marrow.types.VaultEntry>) fails { marrow.types.MarrowError }
-fn get_entry(id: str) -> Option<marrow.types.VaultEntry> fails { marrow.types.MarrowError }
-fn list_entries() -> Vec<marrow.types.VaultEntry> fails { marrow.types.MarrowError }
-fn count() -> i64 fails { marrow.types.MarrowError }
+fn init() fails { hemomnesis.types.HemomnesisError }
+fn put_entries(entries: Vec<hemomnesis.types.VaultEntry>) fails { hemomnesis.types.HemomnesisError }
+fn get_entry(id: str) -> Option<hemomnesis.types.VaultEntry> fails { hemomnesis.types.HemomnesisError }
+fn list_entries() -> Vec<hemomnesis.types.VaultEntry> fails { hemomnesis.types.HemomnesisError }
+fn count() -> i64 fails { hemomnesis.types.HemomnesisError }
 }
 
 const MEMORY_SCHEMA: str = r#"
@@ -111,15 +111,15 @@ busy_ms: SQLITE_BUSY_TIMEOUT_MS,
 /// the 32-bit random suffix prevents collisions across concurrent processes.
 pub fn generate_memory_id(now_ms: i64) -> str needs { std.sys.Random } {
 let ts_u64: u64 = if now_ms < 0 { 0u64 } else { now_ms.to_u64() }
-let ts_part = marrow.base62.encode_u64(ts_u64)
-let seq_part = marrow.base62.encode_u64(std.sync.next_unique_id())
+let ts_part = hemomnesis.base62.encode_u64(ts_u64)
+let seq_part = hemomnesis.base62.encode_u64(std.sync.next_unique_id())
 let rand_val: u64 = try { std.rand.below(4_294_967_296u64)? } catch { _ => 0u64 }
-let rand_part = marrow.base62.encode_u64(rand_val)
+let rand_part = hemomnesis.base62.encode_u64(rand_val)
 "m_${ts_part}_${seq_part}_${rand_part}"
 }
 
-priv fn map_sql_err(e: sql.Error) -> marrow.types.MarrowError {
-marrow.types.MarrowError.Storage { message: "$e" }
+priv fn map_sql_err(e: sql.Error) -> hemomnesis.types.HemomnesisError {
+hemomnesis.types.HemomnesisError.Storage { message: "$e" }
 }
 
 // ---------------------------------------------------------------------------
@@ -127,7 +127,7 @@ marrow.types.MarrowError.Storage { message: "$e" }
 // ---------------------------------------------------------------------------
 
 pub layer MemoryStore.Sqlite(path: str): MemoryStore needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
-fn init() fails { marrow.types.MarrowError } {
+fn init() fails { hemomnesis.types.HemomnesisError } {
 try { provide { sql.sqlite.Open(path.clone(), sqlite_open_options()) } {
 sql.sqlite.Sqlite.pragma_exec("journal_mode = WAL")?
 sql.sqlite.Sqlite.pragma_exec("busy_timeout = 5000")?
@@ -135,18 +135,18 @@ sql.exec_script(MEMORY_SCHEMA)?
 } } catch { e => fail map_sql_err(e) }
 }
 
-fn load_vocab() -> marrow.types.VocabIndex fails { marrow.types.MarrowError } {
+fn load_vocab() -> hemomnesis.types.VocabIndex fails { hemomnesis.types.HemomnesisError } {
 let entries = try { provide { sql.sqlite.Open(path.clone(), sqlite_open_options()) } {
 sql"SELECT code, word, seq, is_canonical FROM vocab ORDER BY seq ASC"
-.query_as<marrow.types.VocabEntry>()?
+.query_as<hemomnesis.types.VocabEntry>()?
 } } catch { e => fail map_sql_err(e) }
-marrow.types.VocabIndex.from_entries(entries)
+hemomnesis.types.VocabIndex.from_entries(entries)
 }
 
-fn list_vocab() -> Vec<marrow.types.VocabEntry> fails { marrow.types.MarrowError } {
+fn list_vocab() -> Vec<hemomnesis.types.VocabEntry> fails { hemomnesis.types.HemomnesisError } {
 try { provide { sql.sqlite.Open(path.clone(), sqlite_open_options()) } {
 sql"SELECT code, word, seq, is_canonical FROM vocab ORDER BY seq ASC"
-.query_as<marrow.types.VocabEntry>()?
+.query_as<hemomnesis.types.VocabEntry>()?
 } } catch { e => fail map_sql_err(e) }
 }
 
@@ -158,20 +158,20 @@ sanitized_text: str,
 raw_bytes: i64,
 strip_stopwords: bool,
 now_ts: i64,
-) -> marrow.types.DecodedMemory fails { marrow.types.MarrowError } {
+) -> hemomnesis.types.DecodedMemory fails { hemomnesis.types.HemomnesisError } {
 try { provide { sql.sqlite.Open(path.clone(), sqlite_open_options()) } {
 let tx_id = sql.Db.begin(sql.TxMode.Immediate)?
 try {
 let decoded = provide { sql.InTx(tx_id) } {
 let entries = sql"SELECT code, word, seq, is_canonical FROM vocab ORDER BY seq ASC"
-.query_as<marrow.types.VocabEntry>()?
-let vocab = marrow.types.VocabIndex.from_entries(entries)
+.query_as<hemomnesis.types.VocabEntry>()?
+let vocab = hemomnesis.types.VocabIndex.from_entries(entries)
 
 let epoch_rows = sql"SELECT value FROM meta WHERE key = 'vocab_epoch' LIMIT 1"
 .query_as<MetaRow>()?
 let epoch = if epoch_rows.len() == 0 { 0 } else { std.num.parse_i64(epoch_rows[0].value) ?? 0 }
 
-let out = marrow.codec.encode_sanitized(sanitized_text.clone(), mut vocab, strip_stopwords, false)
+let out = hemomnesis.codec.encode_sanitized(sanitized_text.clone(), mut vocab, strip_stopwords, false)
 
 for v in out.new_vocab {
 let code = v.code
@@ -189,11 +189,11 @@ let enc_b = out.encoded.len().to_i64()
 let ts = now_ts
 let _ = sql"INSERT INTO memories(id, namespace, tags, encoded, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced) VALUES($mem_id, $ns, $mem_tags, $encoded, $raw_bytes, $enc_b, $epoch, $ts, 0)".exec()?
 
-marrow.types.DecodedMemory {
+hemomnesis.types.DecodedMemory {
 id: id.clone(),
 r#namespace: r#namespace.clone(),
 tags: tags.clone(),
-text: marrow.codec.decode(out.encoded.clone(), vocab),
+text: hemomnesis.codec.decode(out.encoded.clone(), vocab),
 encoded: out.encoded.clone(),
 raw_bytes,
 encoded_bytes: enc_b,
@@ -211,7 +211,7 @@ fail e
 } } catch { e => fail map_sql_err(e) }
 }
 
-fn upsert_remote_memory(record: marrow.types.MemoryRecord) fails { marrow.types.MarrowError } {
+fn upsert_remote_memory(record: hemomnesis.types.MemoryRecord) fails { hemomnesis.types.HemomnesisError } {
 try { provide { sql.sqlite.Open(path.clone(), sqlite_open_options()) } {
 let id = record.id
 let ns = record.r#namespace
@@ -225,7 +225,7 @@ let _ = sql"INSERT INTO memories(id, namespace, tags, encoded, raw_bytes, encode
 } } catch { e => fail map_sql_err(e) }
 }
 
-fn mark_memories_synced(ids: Vec<str>) fails { marrow.types.MarrowError } {
+fn mark_memories_synced(ids: Vec<str>) fails { hemomnesis.types.HemomnesisError } {
 try { provide { sql.sqlite.Open(path.clone(), sqlite_open_options()) } {
 let tx_id = sql.Db.begin(sql.TxMode.Immediate)?
 try {
@@ -242,35 +242,35 @@ fail e
 } } catch { e => fail map_sql_err(e) }
 }
 
-fn get_memory(id: str) -> Option<marrow.types.MemoryRecord> fails { marrow.types.MarrowError } {
+fn get_memory(id: str) -> Option<hemomnesis.types.MemoryRecord> fails { hemomnesis.types.HemomnesisError } {
 try { provide { sql.sqlite.Open(path.clone(), sqlite_open_options()) } {
 let rows = sql"SELECT id, namespace, tags, encoded, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced FROM memories WHERE id = $id LIMIT 1"
-.query_as<marrow.types.MemoryRecord>()?
+.query_as<hemomnesis.types.MemoryRecord>()?
 if rows.len() == 0 { .None } else { .Some(rows[0].clone()) }
 } } catch { e => fail map_sql_err(e) }
 }
 
-fn list_memories(ns: Option<str>, limit: i64) -> Vec<marrow.types.MemoryRecord> fails { marrow.types.MarrowError } {
+fn list_memories(ns: Option<str>, limit: i64) -> Vec<hemomnesis.types.MemoryRecord> fails { hemomnesis.types.HemomnesisError } {
 try { provide { sql.sqlite.Open(path.clone(), sqlite_open_options()) } {
 match ns {
 .Some(ns_filter) =>
 sql"SELECT id, namespace, tags, encoded, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced FROM memories WHERE namespace = $ns_filter ORDER BY updated_at DESC, rowid DESC LIMIT $limit"
-.query_as<marrow.types.MemoryRecord>()?
+.query_as<hemomnesis.types.MemoryRecord>()?
 .None =>
 sql"SELECT id, namespace, tags, encoded, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced FROM memories ORDER BY updated_at DESC, rowid DESC LIMIT $limit"
-.query_as<marrow.types.MemoryRecord>()?
+.query_as<hemomnesis.types.MemoryRecord>()?
 }
 } } catch { e => fail map_sql_err(e) }
 }
 
-fn list_unsynced_memories() -> Vec<marrow.types.MemoryRecord> fails { marrow.types.MarrowError } {
+fn list_unsynced_memories() -> Vec<hemomnesis.types.MemoryRecord> fails { hemomnesis.types.HemomnesisError } {
 try { provide { sql.sqlite.Open(path.clone(), sqlite_open_options()) } {
 sql"SELECT id, namespace, tags, encoded, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced FROM memories WHERE synced = 0 ORDER BY updated_at ASC"
-.query_as<marrow.types.MemoryRecord>()?
+.query_as<hemomnesis.types.MemoryRecord>()?
 } } catch { e => fail map_sql_err(e) }
 }
 
-fn delete_memory(id: str) -> bool fails { marrow.types.MarrowError } {
+fn delete_memory(id: str) -> bool fails { hemomnesis.types.HemomnesisError } {
 try { provide { sql.sqlite.Open(path.clone(), sqlite_open_options()) } {
 let existing = sql"SELECT COUNT(*) AS c FROM memories WHERE id = $id".query_as<CountRow>()?
 if existing.len() == 0 || existing[0].c == 0 {
@@ -281,14 +281,14 @@ true
 } } catch { e => fail map_sql_err(e) }
 }
 
-fn get_vocab_epoch() -> i64 fails { marrow.types.MarrowError } {
+fn get_vocab_epoch() -> i64 fails { hemomnesis.types.HemomnesisError } {
 try { provide { sql.sqlite.Open(path.clone(), sqlite_open_options()) } {
 let rows = sql"SELECT value FROM meta WHERE key = 'vocab_epoch' LIMIT 1".query_as<MetaRow>()?
 if rows.len() == 0 { 0 } else { std.num.parse_i64(rows[0].value) ?? 0 }
 } } catch { e => fail map_sql_err(e) }
 }
 
-fn get_stats(vault_count: i64) -> marrow.types.MemoryStats fails { marrow.types.MarrowError } {
+fn get_stats(vault_count: i64) -> hemomnesis.types.MemoryStats fails { hemomnesis.types.HemomnesisError } {
 try { provide { sql.sqlite.Open(path.clone(), sqlite_open_options()) } {
 let mc = sql"SELECT COUNT() AS c FROM memories".query_as<CountRow>()?[0].c
 let vc = sql"SELECT COUNT() AS c FROM vocab".query_as<CountRow>()?[0].c
@@ -304,7 +304,7 @@ let saved_pct: i64 = if sums.raw_sum > 0 && sums.raw_sum >= sums.enc_sum {
 0
 }
 
-marrow.types.MemoryStats {
+hemomnesis.types.MemoryStats {
 memory_count: mc,
 vocab_size: vc,
 vault_count,
@@ -319,10 +319,10 @@ uncanonical_vocab_count: uncan,
 }
 
 fn reencode_all(
-canonical_vocab: Vec<marrow.types.VocabEntry>,
+canonical_vocab: Vec<hemomnesis.types.VocabEntry>,
 remap: Map<str, str>,
 new_epoch: i64,
-) -> i64 fails { marrow.types.MarrowError } {
+) -> i64 fails { hemomnesis.types.HemomnesisError } {
 try { provide { sql.sqlite.Open(path.clone(), sqlite_open_options()) } {
 let tx_id = sql.Db.begin(sql.TxMode.Immediate)?
 try {
@@ -340,10 +340,10 @@ let _ = sql"INSERT INTO vocab(code, word, seq, is_canonical) VALUES($code, $word
 
 // 2. Rewrite every local memory whose payload changes under remap.
 let all_memories = sql"SELECT id, namespace, tags, encoded, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced FROM memories"
-.query_as<marrow.types.MemoryRecord>()?
+.query_as<hemomnesis.types.MemoryRecord>()?
 let rewritten: i64 = 0
 for m in all_memories {
-let updated_encoded = marrow.codec.reencode(m.encoded.clone(), remap.clone())
+let updated_encoded = hemomnesis.codec.reencode(m.encoded.clone(), remap.clone())
 let new_len = updated_encoded.len().to_i64()
 if updated_encoded != m.encoded {
 rewritten = rewritten + 1
@@ -372,7 +372,7 @@ fail e
 // ---------------------------------------------------------------------------
 
 pub layer VaultStore.Sqlite(path: str): VaultStore needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
-fn init() fails { marrow.types.MarrowError } {
+fn init() fails { hemomnesis.types.HemomnesisError } {
 try { provide { sql.sqlite.Open(path.clone(), sqlite_open_options()) } {
 sql.sqlite.Sqlite.pragma_exec("journal_mode = WAL")?
 sql.sqlite.Sqlite.pragma_exec("busy_timeout = 5000")?
@@ -380,7 +380,7 @@ sql.exec_script(VAULT_SCHEMA)?
 } } catch { e => fail map_sql_err(e) }
 }
 
-fn put_entries(entries: Vec<marrow.types.VaultEntry>) fails { marrow.types.MarrowError } {
+fn put_entries(entries: Vec<hemomnesis.types.VaultEntry>) fails { hemomnesis.types.HemomnesisError } {
 if entries.len() > 0 {
 try { provide { sql.sqlite.Open(path.clone(), sqlite_open_options()) } {
 let tx_id = sql.Db.begin(sql.TxMode.Immediate)?
@@ -403,22 +403,22 @@ fail e
 }
 }
 
-fn get_entry(id: str) -> Option<marrow.types.VaultEntry> fails { marrow.types.MarrowError } {
+fn get_entry(id: str) -> Option<hemomnesis.types.VaultEntry> fails { hemomnesis.types.HemomnesisError } {
 try { provide { sql.sqlite.Open(path.clone(), sqlite_open_options()) } {
 let rows = sql"SELECT id, kind, value, created_at FROM vault_entries WHERE id = $id LIMIT 1"
-.query_as<marrow.types.VaultEntry>()?
+.query_as<hemomnesis.types.VaultEntry>()?
 if rows.len() == 0 { .None } else { .Some(rows[0].clone()) }
 } } catch { e => fail map_sql_err(e) }
 }
 
-fn list_entries() -> Vec<marrow.types.VaultEntry> fails { marrow.types.MarrowError } {
+fn list_entries() -> Vec<hemomnesis.types.VaultEntry> fails { hemomnesis.types.HemomnesisError } {
 try { provide { sql.sqlite.Open(path.clone(), sqlite_open_options()) } {
 sql"SELECT id, kind, value, created_at FROM vault_entries ORDER BY created_at ASC"
-.query_as<marrow.types.VaultEntry>()?
+.query_as<hemomnesis.types.VaultEntry>()?
 } } catch { e => fail map_sql_err(e) }
 }
 
-fn count() -> i64 fails { marrow.types.MarrowError } {
+fn count() -> i64 fails { hemomnesis.types.HemomnesisError } {
 try { provide { sql.sqlite.Open(path.clone(), sqlite_open_options()) } {
 sql"SELECT COUNT(*) AS c FROM vault_entries".query_as<CountRow>()?[0].c
 } } catch { e => fail map_sql_err(e) }
@@ -437,14 +437,14 @@ tags: str,
 strip_stopwords: bool,
 id: str,
 now_ts: i64,
-) -> marrow.types.DecodedMemory needs { MemoryStore, VaultStore } fails { marrow.types.MarrowError } {
-if !marrow.types.is_valid_namespace(r#namespace.clone()) {
-fail marrow.types.MarrowError.InvalidNamespace { input: r#namespace.clone() }
+) -> hemomnesis.types.DecodedMemory needs { MemoryStore, VaultStore } fails { hemomnesis.types.HemomnesisError } {
+if !hemomnesis.types.is_valid_namespace(r#namespace.clone()) {
+fail hemomnesis.types.HemomnesisError.InvalidNamespace { input: r#namespace.clone() }
 }
 
 // Extract vault entries first (pure) and persist them before memory.db
 // so memory.db never holds a dangling {{v:...}} reference.
-let extracted = marrow.classifier.extract_vault_items(content.clone(), now_ts)
+let extracted = hemomnesis.classifier.extract_vault_items(content.clone(), now_ts)
 VaultStore.put_entries(extracted.entries)?
 
 // Load live vocab, allocate new seqs, insert vocab and memory atomically
@@ -473,9 +473,9 @@ pub fn search(
 query: str,
 ns: Option<str>,
 limit: i64,
-) -> Vec<marrow.types.DecodedMemory> needs { MemoryStore } fails { marrow.types.MarrowError } {
+) -> Vec<hemomnesis.types.DecodedMemory> needs { MemoryStore } fails { hemomnesis.types.HemomnesisError } {
 let vocab = MemoryStore.load_vocab()?
-let terms = marrow.codec.query_terms(query, vocab.clone())
+let terms = hemomnesis.codec.query_terms(query, vocab.clone())
 if terms.len() == 0 || limit <= 0 {
 return []
 }
@@ -485,10 +485,10 @@ return []
 let candidates = MemoryStore.list_memories(ns, 9223372036854775807)?
 
 // Score first, decode later: only the `limit` winners pay decode cost.
-let scored: Vec<marrow.types.MemoryRecord> = []
+let scored: Vec<hemomnesis.types.MemoryRecord> = []
 let scores: Vec<f64> = []
 for m in candidates {
-let score = marrow.codec.weighted_match_score(m.encoded.clone(), terms.clone())
+let score = hemomnesis.codec.weighted_match_score(m.encoded.clone(), terms.clone())
 if score > 0.0 {
 scored.push(m.clone())
 scores.push(score)
@@ -498,7 +498,7 @@ scores.push(score)
 // Repeatedly take the best remaining score. Candidates arrive
 // recency-ordered and a strict > keeps the earliest on ties, so equal
 // scores stay most-recent-first without a sort.
-let results: Vec<marrow.types.DecodedMemory> = []
+let results: Vec<hemomnesis.types.DecodedMemory> = []
 let used: Vec<bool> = []
 let u: u64 = 0
 while u < scored.len() {
@@ -518,11 +518,11 @@ idx = idx + 1
 }
 used[best_idx] = true
 let m = scored[best_idx].clone()
-results.push(marrow.types.DecodedMemory {
+results.push(hemomnesis.types.DecodedMemory {
 id: m.id.clone(),
 r#namespace: m.r#namespace.clone(),
 tags: m.tags.clone(),
-text: marrow.codec.decode(m.encoded.clone(), vocab.clone()),
+text: hemomnesis.codec.decode(m.encoded.clone(), vocab.clone()),
 encoded: m.encoded.clone(),
 raw_bytes: m.raw_bytes,
 encoded_bytes: m.encoded_bytes,

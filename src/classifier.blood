@@ -1,11 +1,11 @@
-namespace marrow.classifier
+namespace hemomnesis.classifier
 
 /// Result of extracting non-convertible / sensitive items from raw text.
 pub struct ExtractionResult {
 /// Text with every extracted token replaced by a canonical placeholder {{v:<id>}}.
 pub sanitized_text: str,
 /// Items that MUST be persisted exclusively in vault.db.
-pub entries: Vec<marrow.types.VaultEntry>,
+pub entries: Vec<hemomnesis.types.VaultEntry>,
 }
 
 /// Checks whether a token is already a vault placeholder ({{v:...}}).
@@ -529,7 +529,7 @@ is_secret_key_name(key)
 }
 
 priv fn is_bearer_non_token_word(lower: str) -> bool {
-marrow.stopwords.is_stopword(lower.clone())
+hemomnesis.stopwords.is_stopword(lower.clone())
 || lower == "token"
 || lower == "tokens"
 || lower == "auth"
@@ -676,16 +676,16 @@ priv fn record_vault_item(
 kind: str,
 value: str,
 now_ts: i64,
-mut entries: Vec<marrow.types.VaultEntry>,
+mut entries: Vec<hemomnesis.types.VaultEntry>,
 mut seen: Map<str, bool>,
 ) -> str {
-let fp = marrow.base62.encode_u64(fnv1a_64(value.clone()))
+let fp = hemomnesis.base62.encode_u64(fnv1a_64(value.clone()))
 let prefix = kind[0..1]
 let id = "${prefix}_${fp}"
 
 if !(seen.get_cloned(id.clone()) is .Some(_)) {
 seen.insert(id.clone(), true)
-entries.push(marrow.types.VaultEntry {
+entries.push(hemomnesis.types.VaultEntry {
 id: id.clone(),
 kind: kind.clone(),
 value: value.clone(),
@@ -700,7 +700,7 @@ created_at: now_ts,
 priv fn extract_pem_private_keys(
 text: str,
 now_ts: i64,
-mut entries: Vec<marrow.types.VaultEntry>,
+mut entries: Vec<hemomnesis.types.VaultEntry>,
 mut seen: Map<str, bool>,
 ) -> str {
 let out = std.bytes.Bytes.new()
@@ -755,7 +755,7 @@ out.into_str_lossy()
 /// and returns the sanitized text containing {{v:<id>}} placeholders.
 pub fn extract_vault_items(text: str, now_ts: i64) -> ExtractionResult {
 let out_tokens: Vec<str> = []
-let entries: Vec<marrow.types.VaultEntry> = []
+let entries: Vec<hemomnesis.types.VaultEntry> = []
 let seen: Map<str, bool> = Map.new()
 
 let pre = extract_pem_private_keys(text, now_ts, mut entries, mut seen)
@@ -845,11 +845,11 @@ entries,
 }
 
 test "classifier separates sensitive items and preserves normal words" {
-let input = "Email dev@marrow.dev with key sk-proj-9f8e7d6c5b4a and url https://blood-lang.org on 10.0.0.1"
+let input = "Email dev@hemomnesis.dev with key sk-proj-9f8e7d6c5b4a and url https://blood-lang.org on 10.0.0.1"
 let res = extract_vault_items(input, 1000)
 // Public URL https://blood-lang.org stays searchable; email, api key, and ipv4 go to vault.
 assert res.entries.len() == 3
-assert !res.sanitized_text.contains("dev@marrow.dev")
+assert !res.sanitized_text.contains("dev@hemomnesis.dev")
 assert !res.sanitized_text.contains("sk-proj-9f8e7d6c5b4a")
 assert res.sanitized_text.contains("https://blood-lang.org")
 assert !res.sanitized_text.contains("10.0.0.1")
@@ -857,11 +857,11 @@ assert res.sanitized_text.contains("{{v:")
 }
 
 test "classifier preserves Unix and Windows paths without vaulting" {
-let unix_input = "Edit /home/user/projeto/src/main.blood and ~/config/marrow.toml plus /home/user/app/node_modules/@types/node/index.d.ts"
+let unix_input = "Edit /home/user/projeto/src/main.blood and ~/config/hemomnesis.toml plus /home/user/app/node_modules/@types/node/index.d.ts"
 let ures = extract_vault_items(unix_input, 1000)
 assert ures.entries.len() == 0
 assert ures.sanitized_text.contains("/home/user/projeto/src/main.blood")
-assert ures.sanitized_text.contains("~/config/marrow.toml")
+assert ures.sanitized_text.contains("~/config/hemomnesis.toml")
 assert ures.sanitized_text.contains("/home/user/app/node_modules/@types/node/index.d.ts")
 
 let win_input = "Open C:\\Users\\dev\\projeto\\src\\main.blood and D:\\repo\\src\\app.ts"
@@ -872,15 +872,15 @@ assert wres.sanitized_text.contains("D:\\repo\\src\\app.ts")
 }
 
 test "classifier preserves public URLs but isolates URLs with credentials or query tokens" {
-let pub_input = "Repo https://github.com/HerreraCarlos81/marrow docs https://docs.example.com/guide?page=2&lang=pt#install post https://medium.com/@author/article.html"
+let pub_input = "Repo https://github.com/HerreraCarlos81/hemomnesis docs https://docs.example.com/guide?page=2&lang=pt#install post https://medium.com/@author/article.html"
 let pres = extract_vault_items(pub_input, 1000)
 assert pres.entries.len() == 0
-assert pres.sanitized_text.contains("https://github.com/HerreraCarlos81/marrow")
+assert pres.sanitized_text.contains("https://github.com/HerreraCarlos81/hemomnesis")
 assert pres.sanitized_text.contains("https://docs.example.com/guide?page=2&lang=pt#install")
 assert pres.sanitized_text.contains("https://medium.com/@author/article.html")
 
-let cred_url = "https://user:pass@github.com/HerreraCarlos81/marrow"
-let db_url = "postgres://admin:s3cr3t@db.prod.local:5432/marrow"
+let cred_url = "https://user:pass@github.com/HerreraCarlos81/hemomnesis"
+let db_url = "postgres://admin:s3cr3t@db.prod.local:5432/hemomnesis"
 let query_tok = "https://api.example.com/v1/items?token=my_secret_tok_123"
 let query_key = "https://api.example.com/v1/items?api_key=abc987xyz&page=1"
 let frag_tok = "https://app.example.com/cb#access_token=frag_secret_456"
@@ -971,9 +971,9 @@ assert !pii_res.sanitized_text.contains("12345678901")
 }
 
 test "classifier handles simple and spaced inline code without hijacking ordinary text" {
-let simple = extract_vault_items("Use `marrow` com sentinela `0xDEADBEEF` aqui", 1000)
+let simple = extract_vault_items("Use `hemomnesis` com sentinela `0xDEADBEEF` aqui", 1000)
 assert simple.entries.len() == 0
-assert simple.sanitized_text.contains("`marrow`")
+assert simple.sanitized_text.contains("`hemomnesis`")
 assert simple.sanitized_text.contains("`0xDEADBEEF`")
 
 let spaced = extract_vault_items("Rode `cargo build --release` e `blood check && blood test` no CI", 1000)

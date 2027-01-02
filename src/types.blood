@@ -1,9 +1,9 @@
-namespace marrow.types
+namespace hemomnesis.types
 
-/// Unified error type for Marrow operations.
-/// Every failure is explicit in function signatures via fails { marrow.types.MarrowError }.
+/// Unified error type for Hemomnesis operations.
+/// Every failure is explicit in function signatures via fails { hemomnesis.types.HemomnesisError }.
 @derive(Eq, Show)
-pub enum MarrowError {
+pub enum HemomnesisError {
 InvalidBase62 { input: str },
 InvalidNamespace { input: str },
 NotFound { entity: str, id: str },
@@ -170,7 +170,7 @@ pub firebase_token: Option<str> = .None,
 pub firebase_uid: Option<str> = .None,
 }
 
-/// Summary returned after running marrow sync (or memory_sync MCP tool).
+/// Summary returned after running hemomnesis sync (or memory_sync MCP tool).
 @derive(std.Json, Eq, Show)
 pub struct SyncReport {
 pub remote_vocab_pulled: i64,

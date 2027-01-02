@@ -1,12 +1,12 @@
-// Marrow — Compact, canonical memory for AI agents, written in Blood (targets Blood 0.0.27+).
-// Keeping this manifest at the repository root ensures Marrow is indexed by
+// Hemomnesis — Compact, canonical memory for AI agents, written in Blood (targets Blood 0.0.27+).
+// Keeping this manifest at the repository root ensures Hemomnesis is indexed by
 // Blood ecosystem directories (e.g. bloodrepos.dev and blood.so) and enforces
 // least-privilege capabilities on every dependency.
 
 Package {
-name: "marrow"
+name: "hemomnesis"
 version: "0.1.0"
-entry: "marrow.main"
+entry: "hemomnesis.main"
 
 deps: [
 // Core typed SQL query layer (requires .Clock for timeouts/metrics).
