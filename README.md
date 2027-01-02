@@ -210,10 +210,46 @@ memory by how many distinct query terms it contains:
 (vocabulary + encoded memories) and `vault.db` (secrets). Back them up like
 any file; inspect them with any SQLite tool.
 
-**Canonical sync (optional):** with Firebase configured, `hemomnesis sync`
-reconciles the local vocabulary against a canonical Firestore dictionary and
-re-encodes all memories to the shared codes, so several devices/agents agree
-on what `a` means. Vault sync is off unless you pass `--sync-vault`.
+**Delta sync (optional):** with Firebase configured, `hemomnesis sync`
+exchanges only memory deltas — never vocabulary tables, Base62 codes, or
+vault secrets.
+
+### Sync protocol (strictly-local vocabulary)
+
+- **What is exchanged:** paginated memory deltas in Firestore under
+  `users/{uid}/hemomnesis_memories/{memory_id}` (paginated with
+  `nextPageToken`). Each document carries strictly:
+  `id`, `namespace`, `tags`, faithful sanitized `content`, `updated_at` (ms),
+  and `deleted` (boolean tombstone flag).
+- **Vocabulary is strictly local:** Base62 codes are a purely local search
+  index detail per device — never synced, never globally allocated, and never
+  re-encoded across devices. When a replica receives a remote live memory, it
+  stores `content` as the source of truth and derives its local `encoded`
+  Base62 representation against its own local vocabulary.
+- **Tombstones & conflict resolution:** deleting a memory locally records a
+  tombstone (`deleted = 1`, `synced = 0`, scrubbed content/encoded) so
+  deletions propagate across devices.
+  - *Live vs. live:* strictly newer `updated_at` wins
+    (`remote.updated_at > local.updated_at`).
+  - *Tombstone vs. live:* tombstones win over older **or equal** live updates
+    (`tombstone.updated_at >= live.updated_at`), so a stale replica can never
+    resurrect a deleted memory.
+  - *Revival:* only a **strictly newer** live save of the same ID
+    (`live.updated_at > tombstone.updated_at`) may revive a tombstoned memory.
+  - *Idempotence:* pulling runs before pushing (so stale local copies never
+    overwrite a newer remote tombstone), and re-applying the same delta batch
+    is a no-op.
+- **Vault is NEVER synced:** `vault.db` stays strictly local on each device
+  (`--sync-vault` / `sync_vault` are not supported). Synced `content` only
+  contains redacted `{{v:<id>}}` placeholders.
+- **Breaking change vs. previous sync protocol:** this redesign replaces the
+  earlier experimental canonical-vocabulary sync (`hemomnesis_vocab_words`,
+  `hemomnesis_vocab_codes`, `hemomnesis_vault`, and `encoded`/`vocab_epoch`
+  fields on memory documents). Existing Firestore data written by the old
+  protocol is not wire-compatible — clear old Firestore collections and
+  redeploy [`firebase/firestore.rules`](firebase/firestore.rules) before
+  syncing. Local SQLite `memory.db` files migrate automatically and
+  idempotently (adding the `deleted` column).
 
 ## Configuration
 

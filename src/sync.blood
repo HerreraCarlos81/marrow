@@ -1,185 +1,233 @@
 namespace hemomnesis.sync
 
-const MAX_RETRIES: i64 = 5
-
 /// Effect boundary for remote synchronization backends.
+///
+/// Strictly-local vocabulary protocol:
+///   - Exchanges ONLY memory deltas (`id`, `namespace`, `tags`, faithful `content`,
+///     `updated_at`, `deleted` tombstone flag) via paginated Firestore requests.
+///   - Base62 vocabulary/codes are purely local encoding details and are NEVER synced.
+///   - Vault entries (`vault.db`) are strictly local and are NEVER synced (`content`
+///     carries redacted `{{v:<id>}}` placeholders only).
+///
+/// Implementations:
 ///   - RemoteSync.Noop      -> offline mode (default, zero network I/O)
 ///   - RemoteSync.Firestore -> online mode using Firebase Firestore REST API
-///   - In-memory mock layer   -> used in deterministic multi-device convergence tests
+///   - In-memory mock layer -> used in deterministic multi-device convergence tests
 pub service RemoteSync {
-fn pull_vocab() -> hemomnesis.types.RemoteVocabSnapshot fails { hemomnesis.types.HemomnesisError }
+/// Fetches one paginated batch of remote memory deltas starting at `page_token`
+/// ("" for the first page).
+fn pull_memory_deltas_page(page_token: str) -> hemomnesis.types.RemoteDeltaPage fails { hemomnesis.types.HemomnesisError }
 
-/// Atomically allocates word -> code in the remote canonical dictionary using
-/// dual-document preconditions (exists: false on BOTH vocab_words/{word} AND
-/// vocab_codes/{code}). If another device won the race, fails with SyncConflict.
-fn allocate_word(entry: hemomnesis.types.VocabEntry) fails { hemomnesis.types.HemomnesisError }
-
-fn push_memory(record: hemomnesis.types.MemoryRecord) fails { hemomnesis.types.HemomnesisError }
-fn pull_memories() -> Vec<hemomnesis.types.MemoryRecord> fails { hemomnesis.types.HemomnesisError }
-
-/// Only called when the user explicitly opts in with --sync-vault.
-fn push_vault_entry(entry: hemomnesis.types.VaultEntry) fails { hemomnesis.types.HemomnesisError }
-fn pull_vault_entries() -> Vec<hemomnesis.types.VaultEntry> fails { hemomnesis.types.HemomnesisError }
+/// Pushes one local memory delta (live memory or deletion tombstone) to remote.
+fn push_memory_delta(delta: hemomnesis.types.MemoryDelta) fails { hemomnesis.types.HemomnesisError }
 }
 
 /// Offline-first no-op layer.
 pub layer RemoteSync.Noop: RemoteSync {
-fn pull_vocab() -> hemomnesis.types.RemoteVocabSnapshot fails { hemomnesis.types.HemomnesisError } {
+fn pull_memory_deltas_page(_page_token: str) -> hemomnesis.types.RemoteDeltaPage fails { hemomnesis.types.HemomnesisError } {
 fail hemomnesis.types.HemomnesisError.Config { message: "Firebase sync is not configured. Set HEMOMNESIS_FIREBASE_PROJECT, HEMOMNESIS_FIREBASE_TOKEN, and HEMOMNESIS_FIREBASE_UID." }
 }
-fn allocate_word(_entry: hemomnesis.types.VocabEntry) fails { hemomnesis.types.HemomnesisError } {
+fn push_memory_delta(_delta: hemomnesis.types.MemoryDelta) fails { hemomnesis.types.HemomnesisError } {
 fail hemomnesis.types.HemomnesisError.Config { message: "Firebase sync is disabled." }
 }
-fn push_memory(_record: hemomnesis.types.MemoryRecord) fails { hemomnesis.types.HemomnesisError } { () }
-fn pull_memories() -> Vec<hemomnesis.types.MemoryRecord> fails { hemomnesis.types.HemomnesisError } { [] }
-fn push_vault_entry(_entry: hemomnesis.types.VaultEntry) fails { hemomnesis.types.HemomnesisError } { () }
-fn pull_vault_entries() -> Vec<hemomnesis.types.VaultEntry> fails { hemomnesis.types.HemomnesisError } { [] }
 }
 
-/// Canonical reconciliation algorithm (pure coordination over Blood effects).
+// ---------------------------------------------------------------------------
+// Pure delta / tombstone reconciliation helpers (unit-testable without I/O)
+// ---------------------------------------------------------------------------
+
+/// Pure conflict-resolution rule for applying a remote MemoryDelta against local state.
 ///
-/// Whenever a user connects a device to Firebase (first time or subsequent syncs):
-///   1. Pull the user's canonical Firebase Base62 vocabulary.
-///   2. For every local word:
-///        - If it ALREADY exists in Firebase -> map local_code -> remote_code.
-///        - If it is NEW (only local) -> atomically allocate the next free Base62
-///          code in Firebase (retrying on SyncConflict if another device raced us).
-///   3. Atomically replace the local vocab table and RE-ENCODE ALL local memories
-///      so every local file matches the exact same canonical Firebase Base62 standard!
-///   4. Push newly reformulated local memories and pull missing/newer remote memories.
-///   5. Optionally sync vault.db entries ONLY if sync_vault == true.
-pub fn reconcile_and_sync(sync_vault: bool) -> hemomnesis.types.SyncReport
-needs { hemomnesis.store.MemoryStore, hemomnesis.store.VaultStore, RemoteSync }
-fails { hemomnesis.types.HemomnesisError }
-{
-let attempt: i64 = 0
+/// Rule summary:
+///   - Live vs Live: strictly newer `updated_at` wins (`remote.updated_at > local.updated_at`).
+///   - Tombstone vs Live: tombstone wins on older OR equal (`tombstone.updated_at >= live.updated_at`),
+///     preventing stale replicas from resurrecting deleted memories.
+///   - Revival: only a strictly newer live save of the same ID (`live.updated_at > tombstone.updated_at`)
+///     may revive a tombstoned memory.
+///   - Tombstone vs Tombstone: strictly newer `updated_at` advances the tombstone timestamp.
+///   - Equal/older states return `DeltaDecision.Ignore`, making delta application idempotent.
+pub fn decide_delta(
+local: Option<hemomnesis.types.MemoryDelta>,
+remote: hemomnesis.types.MemoryDelta,
+) -> hemomnesis.types.DeltaDecision {
+hemomnesis.types.decide_delta(local, remote)
+}
 
-while attempt < MAX_RETRIES {
-let remote = RemoteSync.pull_vocab()?
-let local_entries = hemomnesis.store.MemoryStore.list_vocab()?
-
-// Build lookup maps for the canonical remote vocabulary.
-let canonical_by_word: Map<str, hemomnesis.types.VocabEntry> = Map.new()
-let canonical_by_code: Map<str, str> = Map.new()
-let max_seq: i64 = -1
-let canonical_list: Vec<hemomnesis.types.VocabEntry> = []
-
-for r in remote.entries {
-canonical_by_word.insert(r.word.clone(), r.clone())
-canonical_by_code.insert(r.code.clone(), r.word.clone())
-if r.seq > max_seq { max_seq = r.seq }
-canonical_list.push(hemomnesis.types.VocabEntry {
-code: r.code.clone(),
-word: r.word.clone(),
-seq: r.seq,
-is_canonical: 1,
+/// Pure single-delta application over an in-memory map of records keyed by memory ID.
+pub fn apply_delta_to_map(
+mut state: Map<str, hemomnesis.types.MemoryDelta>,
+remote: hemomnesis.types.MemoryDelta,
+) -> hemomnesis.types.DeltaDecision {
+let local = state.get_cloned(remote.id.clone())
+let decision = decide_delta(local.clone(), remote.clone())
+match decision {
+hemomnesis.types.DeltaDecision.CreateLive | hemomnesis.types.DeltaDecision.UpsertLive => {
+let id = remote.id.clone()
+state.insert(id, remote.clone())
+}
+hemomnesis.types.DeltaDecision.ApplyTombstone => {
+let preserved_ns = if remote.r#namespace.len() > 0 {
+remote.r#namespace.clone()
+} else {
+match local {
+.Some(loc) => loc.r#namespace.clone()
+.None => ""
+}
+}
+state.insert(remote.id.clone(), hemomnesis.types.MemoryDelta {
+id: remote.id.clone(),
+r#namespace: preserved_ns,
+tags: "",
+content: "",
+updated_at: remote.updated_at,
+deleted: true,
 })
 }
-
-let remap: Map<str, str> = Map.new()
-let remapped_count: i64 = 0
-let allocated_count: i64 = 0
-let next_seq = max_seq + 1
-let had_conflict = false
-
-for l in local_entries {
-match canonical_by_word.get_view(l.word.clone()) {
-.Some(remote_entry) => {
-// Word already exists in Firebase: converge local code -> canonical remote code.
-if l.code != remote_entry.code {
-remap.insert(l.code.clone(), remote_entry.code.clone())
-remapped_count = remapped_count + 1
+hemomnesis.types.DeltaDecision.Ignore => ()
 }
-}
-.None => {
-// Word is brand new globally: find the next free Base62 code and allocate atomically.
-while canonical_by_code.get_view(hemomnesis.base62.encode_u64(next_seq.to_u64())) is .Some(_) {
-next_seq = next_seq + 1
-}
-let new_code = hemomnesis.base62.encode_u64(next_seq.to_u64())
-let candidate = hemomnesis.types.VocabEntry {
-code: new_code.clone(),
-word: l.word.clone(),
-seq: next_seq,
-is_canonical: 1,
+decision
 }
 
-try {
-RemoteSync.allocate_word(candidate.clone())?
-canonical_by_word.insert(candidate.word.clone(), candidate.clone())
-canonical_by_code.insert(candidate.code.clone(), candidate.word.clone())
-canonical_list.push(candidate)
-if l.code != new_code {
-remap.insert(l.code.clone(), new_code.clone())
-remapped_count = remapped_count + 1
-}
-allocated_count = allocated_count + 1
-next_seq = next_seq + 1
-} catch {
-hemomnesis.types.HemomnesisError.SyncConflict { .. } => {
-// Another device allocated this word or code concurrently — retry from fresh pull!
-had_conflict = true
-break
-}
-other => fail other
-}
-}
+/// Pure batch delta application over an in-memory map, returning a SyncReport summary.
+pub fn apply_deltas_pure(
+mut state: Map<str, hemomnesis.types.MemoryDelta>,
+deltas: Vec<hemomnesis.types.MemoryDelta>,
+) -> hemomnesis.types.SyncReport {
+let created: i64 = 0
+let updated: i64 = 0
+let tombstones: i64 = 0
+let ignored: i64 = 0
+let total: i64 = 0
+
+for d in deltas {
+total = total + 1
+match apply_delta_to_map(mut state, d) {
+hemomnesis.types.DeltaDecision.CreateLive => { created = created + 1 }
+hemomnesis.types.DeltaDecision.UpsertLive => { updated = updated + 1 }
+hemomnesis.types.DeltaDecision.ApplyTombstone => { tombstones = tombstones + 1 }
+hemomnesis.types.DeltaDecision.Ignore => { ignored = ignored + 1 }
 }
 }
 
-if had_conflict {
-attempt = attempt + 1
-continue
+hemomnesis.types.SyncReport {
+pages_pulled: 1,
+deltas_pulled: total,
+memories_created: created,
+memories_updated: updated,
+tombstones_applied: tombstones,
+deltas_ignored: ignored,
+memories_pushed: 0,
+tombstones_pushed: 0,
+}
 }
 
-// Phase 3: Reformulate ALL local memories in a single atomic SQLite transaction.
-let new_epoch = remote.epoch + (if allocated_count > 0 { 1 } else { 0 })
-let rewritten = hemomnesis.store.MemoryStore.reencode_all(canonical_list, remap, new_epoch)?
+/// Converts a local SQLite MemoryRecord into an outbound wire MemoryDelta.
+/// Base62 codes are stripped; faithful sanitized content is resolved locally
+/// (falling back to local vocab decode for legacy rows without `content`).
+pub fn record_to_delta(
+record: hemomnesis.types.MemoryRecord,
+vocab: hemomnesis.types.VocabIndex,
+) -> hemomnesis.types.MemoryDelta {
+if record.deleted != 0 {
+hemomnesis.types.MemoryDelta {
+id: record.id.clone(),
+r#namespace: record.r#namespace.clone(),
+tags: "",
+content: "",
+updated_at: record.updated_at,
+deleted: true,
+}
+} else {
+let faithful = hemomnesis.store.resolve_text(record.content.clone(), record.encoded.clone(), vocab)
+hemomnesis.types.MemoryDelta {
+id: record.id.clone(),
+r#namespace: record.r#namespace.clone(),
+tags: record.tags.clone(),
+content: faithful,
+updated_at: record.updated_at,
+deleted: false,
+}
+}
+}
 
-// Phase 4: Push reformulated unsynced local memories, then pull remote memories.
+/// Synchronizes memories with remote storage as paginated deltas.
+///
+/// Protocol phases:
+///   1. Pull all pages of remote memory deltas via `nextPageToken` and apply each
+///      delta locally using `decide_delta`:
+///        - Live winners are encoded locally against this device's own Base62 vocab.
+///        - Tombstones delete older/equal live memories and block stale resurrections.
+///        - Equal/older deltas are ignored (idempotent).
+///   2. Push remaining unsynced local records (both live memories and local tombstones)
+///      and mark pushed versions synced. Pulling BEFORE pushing prevents a stale
+///      replica from overwriting a newer remote tombstone or update.
+///
+/// Note that `VaultStore` is intentionally absent from the `needs` clause: Blood's
+/// effect system statically guarantees vault.db is never read or synced here.
+pub fn sync_memories() -> hemomnesis.types.SyncReport
+needs { hemomnesis.store.MemoryStore, RemoteSync }
+fails { hemomnesis.types.HemomnesisError }
+{
+// Phase 1: Paginated pull + local delta reconciliation.
+let pages_pulled: i64 = 0
+let deltas_pulled: i64 = 0
+let memories_created: i64 = 0
+let memories_updated: i64 = 0
+let tombstones_applied: i64 = 0
+let deltas_ignored: i64 = 0
+
+let token = ""
+let more = true
+while more {
+let page = RemoteSync.pull_memory_deltas_page(token.clone())?
+pages_pulled = pages_pulled + 1
+for delta in page.deltas {
+deltas_pulled = deltas_pulled + 1
+match hemomnesis.store.MemoryStore.apply_remote_delta(delta)? {
+hemomnesis.types.DeltaDecision.CreateLive => { memories_created = memories_created + 1 }
+hemomnesis.types.DeltaDecision.UpsertLive => { memories_updated = memories_updated + 1 }
+hemomnesis.types.DeltaDecision.ApplyTombstone => { tombstones_applied = tombstones_applied + 1 }
+hemomnesis.types.DeltaDecision.Ignore => { deltas_ignored = deltas_ignored + 1 }
+}
+}
+token = page.next_page_token.clone()
+more = has_next_page(token.clone())
+}
+
+// Phase 2: Push unsynced local deltas (live saves and local tombstones).
 let unsynced = hemomnesis.store.MemoryStore.list_unsynced_memories()?
-let pushed_ids: Vec<str> = []
+let vocab = if unsynced.len() > 0 {
+hemomnesis.store.MemoryStore.load_vocab()?
+} else {
+hemomnesis.types.VocabIndex.empty()
+}
+let pushed_deltas: Vec<hemomnesis.types.MemoryDelta> = []
+let memories_pushed: i64 = 0
+let tombstones_pushed: i64 = 0
+
 for m in unsynced {
-RemoteSync.push_memory(m.clone())?
-pushed_ids.push(m.id.clone())
+let delta = record_to_delta(m.clone(), vocab.clone())
+RemoteSync.push_memory_delta(delta.clone())?
+if delta.deleted {
+tombstones_pushed = tombstones_pushed + 1
+} else {
+memories_pushed = memories_pushed + 1
 }
-if pushed_ids.len() > 0 {
-hemomnesis.store.MemoryStore.mark_memories_synced(pushed_ids.clone())?
+pushed_deltas.push(delta)
 }
-
-let remote_memories = RemoteSync.pull_memories()?
-for rm in remote_memories {
-hemomnesis.store.MemoryStore.upsert_remote_memory(rm)?
-}
-
-// Phase 5: Optional Vault sync (OFF by default for safety!).
-let vault_synced: i64 = 0
-if sync_vault {
-let local_vault = hemomnesis.store.VaultStore.list_entries()?
-for ve in local_vault {
-RemoteSync.push_vault_entry(ve)?
-vault_synced = vault_synced + 1
-}
-let remote_vault = RemoteSync.pull_vault_entries()?
-hemomnesis.store.VaultStore.put_entries(remote_vault.clone())?
-vault_synced = vault_synced + (remote_vault.len().to_i64())
+if pushed_deltas.len() > 0 {
+hemomnesis.store.MemoryStore.mark_deltas_synced(pushed_deltas)?
 }
 
-return hemomnesis.types.SyncReport {
-remote_vocab_pulled: remote.entries.len().to_i64(),
-new_words_allocated: allocated_count,
-local_codes_remapped: remapped_count,
-local_memories_reencoded: rewritten,
-memories_pushed: pushed_ids.len().to_i64(),
-memories_pulled: remote_memories.len().to_i64(),
-vault_entries_synced: vault_synced,
-new_vocab_epoch: new_epoch,
-retries: attempt,
-}
-}
-
-fail hemomnesis.types.HemomnesisError.SyncConflict {
-message: "Exceeded maximum retries ($MAX_RETRIES) while converging canonical vocabulary."
+hemomnesis.types.SyncReport {
+pages_pulled,
+deltas_pulled,
+memories_created,
+memories_updated,
+tombstones_applied,
+deltas_ignored,
+memories_pushed,
+tombstones_pushed,
 }
 }
 
@@ -190,12 +238,13 @@ message: "Exceeded maximum retries ($MAX_RETRIES) while converging canonical voc
 // For sensitive environments, route traffic through a local TLS-terminating proxy
 // (e.g. Caddy/nginx) and override base_url.
 //
-// Collection layout inside Firestore:
+// Collection layout inside Firestore (strictly-local vocab protocol):
 //   projects/{project}/databases/(default)/documents/users/{uid}/
-//     - hemomnesis_vocab_words/{url_encoded_word}   (fields: code, word, seq)
-//     - hemomnesis_vocab_codes/{base62_code}        (fields: code, word, seq)
-//     - hemomnesis_memories/{memory_id}             (fields: id, namespace, tags, encoded, ...)
-//     - hemomnesis_vault/{vault_id}                 (only written if --sync-vault)
+//     - hemomnesis_memories/{memory_id}
+//         fields: id (string), namespace (string), tags (string),
+//                 content (string), updated_at (int), deleted (bool)
+//
+// Vocabulary tables and vault.db are NEVER stored in Firestore.
 
 pub struct FirestoreConfig {
 pub project_id: str,
@@ -208,7 +257,7 @@ priv fn doc_root(cfg: FirestoreConfig) -> str {
 "projects/${cfg.project_id}/databases/(default)/documents/users/${cfg.uid}"
 }
 
-/// Minimal percent-encoding so arbitrary UTF-8 words can safely be Firestore doc IDs.
+/// Minimal percent-encoding so arbitrary UTF-8 IDs/tokens are safe in Firestore URLs.
 priv fn url_encode(s: str) -> str {
 let out = std.bytes.Bytes.new()
 for b in std.bytes.of_str(s) {
@@ -256,13 +305,13 @@ out.into_str_lossy()
 
 /// Firestore list endpoints return at most pageSize documents plus a nextPageToken.
 /// Builds the URL for the next page; an empty token means the first page.
-priv fn firestore_page_url(base: str, page_token: str) -> str {
+pub fn firestore_page_url(base: str, page_token: str) -> str {
 if page_token == "" { return base.clone() }
 "${base}&pageToken=${url_encode(page_token)}"
 }
 
 /// Pagination ends when Firestore omits nextPageToken (decoded as "").
-priv fn has_next_page(page_token: str) -> bool {
+pub fn has_next_page(page_token: str) -> bool {
 page_token != ""
 }
 
@@ -292,81 +341,34 @@ fail hemomnesis.types.HemomnesisError.Sync { message: "Firestore ${op} HTTP ${re
 std.text.from_utf8_lossy(resp.body)
 }
 
-/// Appends a vocab page to the accumulated snapshot; epoch = max seq across ALL pages.
-priv fn merge_vocab_page(acc: hemomnesis.types.RemoteVocabSnapshot, page: hemomnesis.types.RemoteVocabSnapshot) -> hemomnesis.types.RemoteVocabSnapshot {
-let entries = acc.entries.clone()
-for e in page.entries { entries.push(e.clone()) }
-let epoch = acc.epoch
-if page.epoch > epoch { epoch = page.epoch }
-hemomnesis.types.RemoteVocabSnapshot { entries, epoch }
+/// Serializes a MemoryDelta into a Firestore REST document body.
+/// Contains strictly (id, namespace, tags, content, updated_at, deleted) — never
+/// Base62 codes, vocab epochs, or raw vault secrets.
+pub fn encode_firestore_delta_body(delta: hemomnesis.types.MemoryDelta) -> str {
+let ns_esc = json_escape(delta.r#namespace)
+let del_lit = if delta.deleted { "true" } else { "false" }
+let body = "{\"fields\":{"
+body.push("\"id\":{\"stringValue\":\"${json_escape(delta.id)}\"},")
+body.push("\"namespace\":{\"stringValue\":\"${ns_esc}\"},")
+body.push("\"tags\":{\"stringValue\":\"${json_escape(delta.tags)}\"},")
+body.push("\"content\":{\"stringValue\":\"${json_escape(delta.content)}\"},")
+body.push("\"updated_at\":{\"integerValue\":\"${delta.updated_at}\"},")
+body.push("\"deleted\":{\"booleanValue\":${del_lit}}")
+body.push("}}")
+body
 }
 
 pub layer RemoteSync.Firestore(cfg: FirestoreConfig): RemoteSync needs { http.Client } {
-fn pull_vocab() -> hemomnesis.types.RemoteVocabSnapshot fails { hemomnesis.types.HemomnesisError } {
-let base = "${cfg.base_url}/v1/${doc_root(cfg.clone())}/hemomnesis_vocab_words?pageSize=1000"
-let acc = hemomnesis.types.RemoteVocabSnapshot { entries: [], epoch: 0 }
-let token = ""
-let more = true
-while more {
-let body = firestore_get_page(cfg.clone(), firestore_page_url(base.clone(), token.clone()), "pull_vocab")?
-let page = parse_firestore_vocab_page(body)?
-acc = merge_vocab_page(acc, page.snapshot.clone())
-token = page.next_page_token.clone()
-more = has_next_page(token.clone())
-}
-acc
+fn pull_memory_deltas_page(page_token: str) -> hemomnesis.types.RemoteDeltaPage fails { hemomnesis.types.HemomnesisError } {
+let base = "${cfg.base_url}/v1/${doc_root(cfg.clone())}/hemomnesis_memories?pageSize=1000"
+let url = firestore_page_url(base, page_token)
+let body = firestore_get_page(cfg.clone(), url, "pull_memories")?
+parse_firestore_delta_page(body)?
 }
 
-fn allocate_word(entry: hemomnesis.types.VocabEntry) fails { hemomnesis.types.HemomnesisError } {
-let root = doc_root(cfg.clone())
-let word_doc = "${root}/hemomnesis_vocab_words/${url_encode(entry.word.clone())}"
-let code_doc = "${root}/hemomnesis_vocab_codes/${entry.code}"
-let w_esc = json_escape(entry.word.clone())
-let c_esc = json_escape(entry.code.clone())
-let seq = entry.seq
-
-// Atomic dual-document Firestore :commit with currentDocument.exists: false.
-// Guarantees a strict 1-to-1 bijection between words and Base62 codes across all devices.
-let body = "{\"writes\":["
-body.push("{\"update\":{\"name\":\"${word_doc}\",\"fields\":{\"word\":{\"stringValue\":\"${w_esc}\"},\"code\":{\"stringValue\":\"${c_esc}\"},\"seq\":{\"integerValue\":\"${seq}\"}}},\"currentDocument\":{\"exists\":false}},")
-body.push("{\"update\":{\"name\":\"${code_doc}\",\"fields\":{\"word\":{\"stringValue\":\"${w_esc}\"},\"code\":{\"stringValue\":\"${c_esc}\"},\"seq\":{\"integerValue\":\"${seq}\"}}},\"currentDocument\":{\"exists\":false}}")
-body.push("]}")
-
-let url = "${cfg.base_url}/v1/projects/${cfg.project_id}/databases/(default)/documents:commit"
-let resp = try {
-http.Client.post(url, http.ClientBody.Json { data: body }, headers: [
-("Authorization", "Bearer ${cfg.bearer_token}"),
-("Content-Type", "application/json"),
-])?
-} catch { e =>
-fail hemomnesis.types.HemomnesisError.Sync { message: "Firestore allocate_word failed: $e" }
-}
-
-if resp.status == 401 || resp.status == 403 {
-fail hemomnesis.types.HemomnesisError.Sync { message: firestore_auth_error_message("allocate_word", "${resp.status}") }
-}
-
-if resp.status == 400 || resp.status == 409 || resp.status == 412 {
-fail hemomnesis.types.HemomnesisError.SyncConflict { message: "Concurrent allocation conflict for '${entry.word}' -> '${entry.code}'" }
-}
-if resp.status >= 400 {
-fail hemomnesis.types.HemomnesisError.Sync { message: "Firestore commit HTTP ${resp.status}: ${std.text.from_utf8_lossy(resp.body)}" }
-}
-}
-
-fn push_memory(record: hemomnesis.types.MemoryRecord) fails { hemomnesis.types.HemomnesisError } {
-let url = "${cfg.base_url}/v1/${doc_root(cfg.clone())}/hemomnesis_memories/${url_encode(record.id.clone())}"
-let body = "{\"fields\":{"
-body.push("\"id\":{\"stringValue\":\"${json_escape(record.id)}\"},")
-let ns_esc = json_escape(record.r#namespace)
-body.push("\"namespace\":{\"stringValue\":\"${ns_esc}\"},")
-body.push("\"tags\":{\"stringValue\":\"${json_escape(record.tags)}\"},")
-body.push("\"encoded\":{\"stringValue\":\"${json_escape(record.encoded)}\"},")
-body.push("\"raw_bytes\":{\"integerValue\":\"${record.raw_bytes}\"},")
-body.push("\"encoded_bytes\":{\"integerValue\":\"${record.encoded_bytes}\"},")
-body.push("\"vocab_epoch\":{\"integerValue\":\"${record.vocab_epoch}\"},")
-body.push("\"updated_at\":{\"integerValue\":\"${record.updated_at}\"}")
-body.push("}}" )
+fn push_memory_delta(delta: hemomnesis.types.MemoryDelta) fails { hemomnesis.types.HemomnesisError } {
+let url = "${cfg.base_url}/v1/${doc_root(cfg.clone())}/hemomnesis_memories/${url_encode(delta.id.clone())}"
+let body = encode_firestore_delta_body(delta)
 
 let resp = try {
 http.Client.patch(url, http.ClientBody.Json { data: body }, headers: [
@@ -383,61 +385,6 @@ if resp.status >= 400 {
 fail hemomnesis.types.HemomnesisError.Sync { message: "Firestore push HTTP ${resp.status}: ${std.text.from_utf8_lossy(resp.body)}" }
 }
 }
-
-fn pull_memories() -> Vec<hemomnesis.types.MemoryRecord> fails { hemomnesis.types.HemomnesisError } {
-let base = "${cfg.base_url}/v1/${doc_root(cfg.clone())}/hemomnesis_memories?pageSize=1000"
-let out: Vec<hemomnesis.types.MemoryRecord> = []
-let token = ""
-let more = true
-while more {
-let body = firestore_get_page(cfg.clone(), firestore_page_url(base.clone(), token.clone()), "pull_memories")?
-let page = parse_firestore_memory_page(body)?
-for r in page.records { out.push(r.clone()) }
-token = page.next_page_token.clone()
-more = has_next_page(token.clone())
-}
-out
-}
-
-fn push_vault_entry(entry: hemomnesis.types.VaultEntry) fails { hemomnesis.types.HemomnesisError } {
-let url = "${cfg.base_url}/v1/${doc_root(cfg.clone())}/hemomnesis_vault/${url_encode(entry.id.clone())}"
-let body = "{\"fields\":{"
-body.push("\"id\":{\"stringValue\":\"${json_escape(entry.id)}\"},")
-body.push("\"kind\":{\"stringValue\":\"${json_escape(entry.kind)}\"},")
-body.push("\"value\":{\"stringValue\":\"${json_escape(entry.value)}\"},")
-body.push("\"created_at\":{\"integerValue\":\"${entry.created_at}\"}")
-body.push("}}")
-
-let resp = try {
-http.Client.patch(url, http.ClientBody.Json { data: body }, headers: [
-("Authorization", "Bearer ${cfg.bearer_token}"),
-("Content-Type", "application/json"),
-])?
-} catch { e =>
-fail hemomnesis.types.HemomnesisError.Sync { message: "Firestore push_vault_entry failed: $e" }
-}
-if resp.status == 401 || resp.status == 403 {
-fail hemomnesis.types.HemomnesisError.Sync { message: firestore_auth_error_message("push_vault_entry", "${resp.status}") }
-}
-if resp.status >= 400 {
-fail hemomnesis.types.HemomnesisError.Sync { message: "Firestore vault push HTTP ${resp.status}: ${std.text.from_utf8_lossy(resp.body)}" }
-}
-}
-
-fn pull_vault_entries() -> Vec<hemomnesis.types.VaultEntry> fails { hemomnesis.types.HemomnesisError } {
-let base = "${cfg.base_url}/v1/${doc_root(cfg.clone())}/hemomnesis_vault?pageSize=1000"
-let out: Vec<hemomnesis.types.VaultEntry> = []
-let token = ""
-let more = true
-while more {
-let body = firestore_get_page(cfg.clone(), firestore_page_url(base.clone(), token.clone()), "pull_vault_entries")?
-let page = parse_firestore_vault_page(body)?
-for v in page.entries { out.push(v.clone()) }
-token = page.next_page_token.clone()
-more = has_next_page(token.clone())
-}
-out
-}
 }
 
 // ---------------------------------------------------------------------------
@@ -451,28 +398,16 @@ priv struct FsString { pub stringValue: str = "" }
 priv struct FsInt { pub integerValue: str = "0" }
 
 @derive(std.Json)
-priv struct FsVocabFields {
-pub word: FsString,
-pub code: FsString,
-pub seq: FsInt,
-}
-
-@derive(std.Json)
-priv struct FsVocabDoc { pub fields: FsVocabFields }
-
-@derive(std.Json)
-priv struct FsVocabList { pub documents: Vec<FsVocabDoc> = [], pub nextPageToken: str = "" }
+priv struct FsBool { pub booleanValue: bool = false }
 
 @derive(std.Json)
 priv struct FsMemoryFields {
 pub id: FsString,
-pub r#namespace: FsString,
-pub tags: FsString,
-pub encoded: FsString,
-pub raw_bytes: FsInt,
-pub encoded_bytes: FsInt,
-pub vocab_epoch: FsInt,
+pub r#namespace: Option<FsString> = .None,
+pub tags: Option<FsString> = .None,
+pub content: Option<FsString> = .None,
 pub updated_at: FsInt,
+pub deleted: Option<FsBool> = .None,
 }
 
 @derive(std.Json)
@@ -481,81 +416,42 @@ priv struct FsMemoryDoc { pub fields: FsMemoryFields }
 @derive(std.Json)
 priv struct FsMemoryList { pub documents: Vec<FsMemoryDoc> = [], pub nextPageToken: str = "" }
 
-@derive(std.Json)
-priv struct FsVaultFields {
-pub id: FsString,
-pub kind: FsString,
-pub value: FsString,
-pub created_at: FsInt,
+/// Parses one Firestore list-documents JSON response into a RemoteDeltaPage.
+pub fn parse_firestore_delta_page(body: str) -> hemomnesis.types.RemoteDeltaPage fails { hemomnesis.types.HemomnesisError } {
+let parsed = try { std.json.decode<FsMemoryList>(body)? } catch { e =>
+fail hemomnesis.types.HemomnesisError.Serialization { message: "Invalid Firestore memory delta JSON: $e" }
 }
-
-@derive(std.Json)
-priv struct FsVaultDoc { pub fields: FsVaultFields }
-
-@derive(std.Json)
-priv struct FsVaultList { pub documents: Vec<FsVaultDoc> = [], pub nextPageToken: str = "" }
-
-priv struct FsVocabPage { pub snapshot: hemomnesis.types.RemoteVocabSnapshot, pub next_page_token: str }
-priv struct FsMemoryPage { pub records: Vec<hemomnesis.types.MemoryRecord>, pub next_page_token: str }
-priv struct FsVaultPage { pub entries: Vec<hemomnesis.types.VaultEntry>, pub next_page_token: str }
-
-priv fn parse_firestore_vocab_page(body: str) -> FsVocabPage fails { hemomnesis.types.HemomnesisError } {
-let parsed = try { std.json.decode<FsVocabList>(body)? } catch { e =>
-fail hemomnesis.types.HemomnesisError.Serialization { message: "Invalid Firestore vocab JSON: $e" }
-}
-let entries: Vec<hemomnesis.types.VocabEntry> = []
-let max_seq: i64 = 0
+let out: Vec<hemomnesis.types.MemoryDelta> = []
 for d in parsed.documents {
-let seq = std.num.parse_i64(d.fields.seq.integerValue) ?? 0
-if seq > max_seq { max_seq = seq }
-entries.push(hemomnesis.types.VocabEntry {
-word: d.fields.word.stringValue.clone(),
-code: d.fields.code.stringValue.clone(),
-seq,
-is_canonical: 1,
+let ns = match d.fields.r#namespace {
+.Some(s) => s.stringValue.clone()
+.None => ""
+}
+let tags = match d.fields.tags {
+.Some(s) => s.stringValue.clone()
+.None => ""
+}
+let content = match d.fields.content {
+.Some(s) => s.stringValue.clone()
+.None => ""
+}
+let deleted = match d.fields.deleted {
+.Some(b) => b.booleanValue
+.None => false
+}
+out.push(hemomnesis.types.MemoryDelta {
+id: d.fields.id.stringValue.clone(),
+r#namespace: ns,
+tags,
+content,
+updated_at: std.num.parse_i64(d.fields.updated_at.integerValue) ?? 0,
+deleted,
 })
 }
-FsVocabPage {
-snapshot: hemomnesis.types.RemoteVocabSnapshot { entries, epoch: max_seq },
+hemomnesis.types.RemoteDeltaPage {
+deltas: out,
 next_page_token: parsed.nextPageToken.clone(),
 }
-}
-
-priv fn parse_firestore_memory_page(body: str) -> FsMemoryPage fails { hemomnesis.types.HemomnesisError } {
-let parsed = try { std.json.decode<FsMemoryList>(body)? } catch { e =>
-fail hemomnesis.types.HemomnesisError.Serialization { message: "Invalid Firestore memory JSON: $e" }
-}
-let out: Vec<hemomnesis.types.MemoryRecord> = []
-for d in parsed.documents {
-out.push(hemomnesis.types.MemoryRecord {
-id: d.fields.id.stringValue.clone(),
-r#namespace: d.fields.r#namespace.stringValue.clone(),
-tags: d.fields.tags.stringValue.clone(),
-encoded: d.fields.encoded.stringValue.clone(),
-raw_bytes: std.num.parse_i64(d.fields.raw_bytes.integerValue) ?? 0,
-encoded_bytes: std.num.parse_i64(d.fields.encoded_bytes.integerValue) ?? 0,
-vocab_epoch: std.num.parse_i64(d.fields.vocab_epoch.integerValue) ?? 0,
-updated_at: std.num.parse_i64(d.fields.updated_at.integerValue) ?? 0,
-synced: 1,
-})
-}
-FsMemoryPage { records: out, next_page_token: parsed.nextPageToken.clone() }
-}
-
-priv fn parse_firestore_vault_page(body: str) -> FsVaultPage fails { hemomnesis.types.HemomnesisError } {
-let parsed = try { std.json.decode<FsVaultList>(body)? } catch { e =>
-fail hemomnesis.types.HemomnesisError.Serialization { message: "Invalid Firestore vault JSON: $e" }
-}
-let out: Vec<hemomnesis.types.VaultEntry> = []
-for d in parsed.documents {
-out.push(hemomnesis.types.VaultEntry {
-id: d.fields.id.stringValue.clone(),
-kind: d.fields.kind.stringValue.clone(),
-value: d.fields.value.stringValue.clone(),
-created_at: std.num.parse_i64(d.fields.created_at.integerValue) ?? 0,
-})
-}
-FsVaultPage { entries: out, next_page_token: parsed.nextPageToken.clone() }
 }
 
 test "firestore page url escapes token and pagination ends without token" {
@@ -566,33 +462,72 @@ assert has_next_page("T1")
 assert !has_next_page("")
 }
 
-test "firestore vocab pages parse nextPageToken and epoch spans all pages" {
-let p1 = parse_firestore_vocab_page("{\"documents\":[{\"fields\":{\"word\":{\"stringValue\":\"alpha\"},\"code\":{\"stringValue\":\"7\"},\"seq\":{\"integerValue\":\"7\"}}}],\"nextPageToken\":\"T1\"}")?
-assert p1.next_page_token == "T1"
-let p2 = parse_firestore_vocab_page("{\"documents\":[{\"fields\":{\"word\":{\"stringValue\":\"beta\"},\"code\":{\"stringValue\":\"3\"},\"seq\":{\"integerValue\":\"3\"}}}]}")?
+test "firestore delta pages parse live memories, tombstones, empty page, and nextPageToken" {
+let p1 = parse_firestore_delta_page("{\"documents\":[{\"fields\":{\"id\":{\"stringValue\":\"m1\"},\"namespace\":{\"stringValue\":\"work\"},\"tags\":{\"stringValue\":\"pref\"},\"content\":{\"stringValue\":\"A memória usa {{v:a_1}}\"},\"updated_at\":{\"integerValue\":\"1000\"},\"deleted\":{\"booleanValue\":false}}}],\"nextPageToken\":\"P2\"}")?
+assert p1.deltas.len() == 1
+assert p1.deltas[0].id == "m1"
+assert p1.deltas[0].r#namespace == "work"
+assert p1.deltas[0].tags == "pref"
+assert p1.deltas[0].content == "A memória usa {{v:a_1}}"
+assert p1.deltas[0].updated_at == 1000
+assert !p1.deltas[0].deleted
+assert p1.next_page_token == "P2"
+assert has_next_page(p1.next_page_token.clone())
+
+let p2 = parse_firestore_delta_page("{\"documents\":[{\"fields\":{\"id\":{\"stringValue\":\"m2\"},\"namespace\":{\"stringValue\":\"work\"},\"tags\":{\"stringValue\":\"\"},\"content\":{\"stringValue\":\"\"},\"updated_at\":{\"integerValue\":\"2000\"},\"deleted\":{\"booleanValue\":true}}}]}")?
+assert p2.deltas.len() == 1
+assert p2.deltas[0].id == "m2"
+assert p2.deltas[0].deleted
+assert p2.deltas[0].content == ""
+assert p2.deltas[0].updated_at == 2000
 assert p2.next_page_token == ""
 assert !has_next_page(p2.next_page_token.clone())
-let acc = merge_vocab_page(hemomnesis.types.RemoteVocabSnapshot { entries: [], epoch: 0 }, p1.snapshot.clone())
-acc = merge_vocab_page(acc, p2.snapshot.clone())
-assert acc.entries.len() == 2
-assert acc.epoch == 7
-let empty = parse_firestore_vocab_page("{}")?
-assert empty.snapshot.entries.len() == 0
+
+let empty = parse_firestore_delta_page("{}")?
+assert empty.deltas.len() == 0
 assert empty.next_page_token == ""
 }
 
-test "firestore memory and vault pages parse nextPageToken" {
-let m = parse_firestore_memory_page("{\"documents\":[{\"fields\":{\"id\":{\"stringValue\":\"m1\"},\"namespace\":{\"stringValue\":\"ns\"},\"tags\":{\"stringValue\":\"\"},\"encoded\":{\"stringValue\":\"x\"},\"raw_bytes\":{\"integerValue\":\"1\"},\"encoded_bytes\":{\"integerValue\":\"1\"},\"vocab_epoch\":{\"integerValue\":\"1\"},\"updated_at\":{\"integerValue\":\"1\"}}}],\"nextPageToken\":\"M2\"}")?
-assert m.records.len() == 1
-assert m.next_page_token == "M2"
-let v = parse_firestore_vault_page("{\"documents\":[{\"fields\":{\"id\":{\"stringValue\":\"v1\"},\"kind\":{\"stringValue\":\"secret\"},\"value\":{\"stringValue\":\"s\"},\"created_at\":{\"integerValue\":\"1\"}}}]}")?
-assert v.entries.len() == 1
-assert v.next_page_token == ""
+test "firestore delta body encodes strictly memory fields with no vocab or codes" {
+let delta = hemomnesis.types.MemoryDelta {
+id: "m_42",
+r#namespace: "proj",
+tags: "a,b",
+content: "Ação com {{v:k1}}\nlinha 2",
+updated_at: 1700000000,
+deleted: false,
+}
+let body = encode_firestore_delta_body(delta.clone())
+assert !body.contains("\"encoded\"")
+assert !body.contains("\"vocab_epoch\"")
+assert !body.contains("\"raw_bytes\"")
+assert !body.contains("\"encoded_bytes\"")
+assert body.contains("\"content\":{\"stringValue\":\"Ação com {{v:k1}}\\nlinha 2\"}")
+assert body.contains("\"deleted\":{\"booleanValue\":false}")
+
+// Round-trip serialized document through the page parser.
+let page = parse_firestore_delta_page("{\"documents\":[${body}]}")?
+assert page.deltas.len() == 1
+assert page.deltas[0] == delta
+
+let tomb = hemomnesis.types.MemoryDelta {
+id: "m_42",
+r#namespace: "proj",
+tags: "",
+content: "",
+updated_at: 1700000500,
+deleted: true,
+}
+let tomb_body = encode_firestore_delta_body(tomb.clone())
+assert tomb_body.contains("\"deleted\":{\"booleanValue\":true}")
+let tomb_page = parse_firestore_delta_page("{\"documents\":[${tomb_body}]}")?
+assert tomb_page.deltas.len() == 1
+assert tomb_page.deltas[0] == tomb
 }
 
 test "firestore 401/403 message points to expired HEMOMNESIS_FIREBASE_TOKEN" {
-let msg = firestore_auth_error_message("pull_vocab", "401")
-assert msg.starts_with("Firestore pull_vocab HTTP 401:")
+let msg = firestore_auth_error_message("pull_memories", "401")
+assert msg.starts_with("Firestore pull_memories HTTP 401:")
 assert msg.ends_with("Set a fresh HEMOMNESIS_FIREBASE_TOKEN and re-run sync.")
 }
 
@@ -610,4 +545,120 @@ ctl.push_str("y")
 assert json_escape(ctl.into_str_lossy()) == "x\\u0001\\u001fy"
 assert !json_escape("line1\nline2\r\n").contains("\n")
 assert json_escape("memória ok") == "memória ok"
+}
+
+test "pure delta conflict rules: create, update, tombstone dominance, revival, and idempotence" {
+let state: Map<str, hemomnesis.types.MemoryDelta> = Map.new()
+
+// 1. Create live memory
+let d1 = hemomnesis.types.MemoryDelta {
+id: "m1",
+r#namespace: "default",
+tags: "t1",
+content: "Versão inicial",
+updated_at: 100,
+deleted: false,
+}
+assert apply_delta_to_map(mut state, d1.clone()) == hemomnesis.types.DeltaDecision.CreateLive
+assert state.get_cloned("m1") == .Some(d1.clone())
+
+// 2. Idempotent re-apply changes nothing
+assert apply_delta_to_map(mut state, d1.clone()) == hemomnesis.types.DeltaDecision.Ignore
+assert state.get_cloned("m1") == .Some(d1.clone())
+
+// 3. Strictly newer live update replaces older live memory
+let d2 = hemomnesis.types.MemoryDelta {
+id: "m1",
+r#namespace: "default",
+tags: "t1,t2",
+content: "Versão atualizada",
+updated_at: 200,
+deleted: false,
+}
+assert apply_delta_to_map(mut state, d2.clone()) == hemomnesis.types.DeltaDecision.UpsertLive
+assert state.get_cloned("m1") == .Some(d2.clone())
+
+// 4. Stale live update is ignored
+assert apply_delta_to_map(mut state, d1.clone()) == hemomnesis.types.DeltaDecision.Ignore
+assert state.get_cloned("m1") == .Some(d2.clone())
+
+// 5. Older tombstone (150 < 200) does not delete strictly newer live save
+let old_tomb = hemomnesis.types.MemoryDelta {
+id: "m1",
+r#namespace: "default",
+tags: "",
+content: "",
+updated_at: 150,
+deleted: true,
+}
+assert apply_delta_to_map(mut state, old_tomb) == hemomnesis.types.DeltaDecision.Ignore
+assert state.get_cloned("m1") == .Some(d2.clone())
+
+// 6. Equal-timestamp tombstone (200 >= 200) wins over live update
+let eq_tomb = hemomnesis.types.MemoryDelta {
+id: "m1",
+r#namespace: "default",
+tags: "",
+content: "",
+updated_at: 200,
+deleted: true,
+}
+assert apply_delta_to_map(mut state, eq_tomb.clone()) == hemomnesis.types.DeltaDecision.ApplyTombstone
+assert state.get_cloned("m1") == .Some(eq_tomb.clone())
+
+// 7. Stale/equal live copy cannot resurrect tombstoned memory
+assert apply_delta_to_map(mut state, d1.clone()) == hemomnesis.types.DeltaDecision.Ignore
+assert apply_delta_to_map(mut state, d2.clone()) == hemomnesis.types.DeltaDecision.Ignore
+assert state.get_cloned("m1") == .Some(eq_tomb.clone())
+
+// 8. Re-applying equal tombstone is idempotent
+assert apply_delta_to_map(mut state, eq_tomb.clone()) == hemomnesis.types.DeltaDecision.Ignore
+assert state.get_cloned("m1") == .Some(eq_tomb.clone())
+
+// 9. Strictly newer tombstone advances timestamp
+let newer_tomb = hemomnesis.types.MemoryDelta {
+id: "m1",
+r#namespace: "default",
+tags: "",
+content: "",
+updated_at: 250,
+deleted: true,
+}
+assert apply_delta_to_map(mut state, newer_tomb.clone()) == hemomnesis.types.DeltaDecision.ApplyTombstone
+assert state.get_cloned("m1") == .Some(newer_tomb.clone())
+
+// 10. Only a strictly newer live save (251 > 250) may revive the ID
+let revived = hemomnesis.types.MemoryDelta {
+id: "m1",
+r#namespace: "default",
+tags: "revived",
+content: "Revivida",
+updated_at: 251,
+deleted: false,
+}
+assert apply_delta_to_map(mut state, revived.clone()) == hemomnesis.types.DeltaDecision.UpsertLive
+assert state.get_cloned("m1") == .Some(revived)
+}
+
+test "pure batch delta apply is idempotent on replay" {
+let state: Map<str, hemomnesis.types.MemoryDelta> = Map.new()
+let batch: Vec<hemomnesis.types.MemoryDelta> = [
+hemomnesis.types.MemoryDelta { id: "a", r#namespace: "ns", tags: "", content: "um", updated_at: 10, deleted: false },
+hemomnesis.types.MemoryDelta { id: "b", r#namespace: "ns", tags: "", content: "dois", updated_at: 20, deleted: false },
+hemomnesis.types.MemoryDelta { id: "b", r#namespace: "ns", tags: "", content: "", updated_at: 30, deleted: true },
+hemomnesis.types.MemoryDelta { id: "b", r#namespace: "ns", tags: "", content: "dois", updated_at: 20, deleted: false },
+]
+let r1 = apply_deltas_pure(mut state, batch.clone())
+assert r1.deltas_pulled == 4
+assert r1.memories_created == 2
+assert r1.tombstones_applied == 1
+assert r1.deltas_ignored == 1
+
+// Replaying the exact same delta batch changes nothing.
+let r2 = apply_deltas_pure(mut state, batch)
+assert r2.deltas_pulled == 4
+assert r2.memories_created == 0
+assert r2.memories_updated == 0
+assert r2.tombstones_applied == 0
+assert r2.deltas_ignored == 4
 }

@@ -1,21 +1,114 @@
 namespace hemomnesis.tests
 
-/// Integration test proving that:
-///   1. Two offline devices can independently allocate conflicting Base62 codes
-///      (Device A: "0" = "blood", Device B: "0" = "firebase").
-///   2. After both sync against the same canonical remote dictionary, Device B's
-///      local memories are automatically RE-ENCODED to match Device A's / Firebase's
-///      exact Base62 codes.
-///   3. Vault items (API keys, emails) NEVER leak into the Base62 vocabulary or
-///      into encoded memory strings.
-///
-/// NOTE: Uses in-memory SQLite (sql.sqlite.Memory) and an in-memory mock remote
-/// via Blood's provide layers — zero disk, zero network, zero flaky timers.
-@derive(Eq, Show)
-priv struct MockCloudState {
-pub vocab: Vec<hemomnesis.types.VocabEntry>,
-pub memories: Vec<hemomnesis.types.MemoryRecord>,
-pub vault: Vec<hemomnesis.types.VaultEntry>,
+/// In-memory SQLite-backed mock Firestore layer for deterministic multi-device,
+/// tombstone, idempotence, and multi-page pagination tests (zero disk, zero network).
+const MOCK_REMOTE_SCHEMA: str = r#"
+CREATE TABLE IF NOT EXISTS remote_deltas (
+id TEXT PRIMARY KEY,
+namespace TEXT NOT NULL,
+tags TEXT NOT NULL,
+content TEXT NOT NULL,
+updated_at INTEGER NOT NULL,
+deleted INTEGER NOT NULL DEFAULT 0
+);
+"#
+
+@derive(sql.Row)
+priv struct RemoteDeltaRow {
+pub id: str,
+pub r#namespace: str,
+pub tags: str,
+pub content: str,
+pub updated_at: i64,
+pub deleted: i64,
+}
+
+priv fn init_mock_remote(path: str)
+needs { std.sys.Clock, std.sys.Fs, std.sys.Random }
+fails { hemomnesis.types.HemomnesisError }
+{
+try {
+provide { sql.sqlite.Open(path, busy_ms: hemomnesis.store.SQLITE_BUSY_TIMEOUT_MS) } {
+sql.exec_script(MOCK_REMOTE_SCHEMA)?
+}
+} catch { e => fail hemomnesis.types.HemomnesisError.Storage { message: "$e" } }
+}
+
+priv fn list_mock_remote(path: str) -> Vec<hemomnesis.types.MemoryDelta>
+needs { std.sys.Clock, std.sys.Fs, std.sys.Random }
+fails { hemomnesis.types.HemomnesisError }
+{
+let rows = try {
+provide { sql.sqlite.Open(path, busy_ms: hemomnesis.store.SQLITE_BUSY_TIMEOUT_MS) } {
+sql"SELECT id, namespace, tags, content, updated_at, deleted FROM remote_deltas ORDER BY id ASC"
+.query_as<RemoteDeltaRow>()?
+}
+} catch { e => fail hemomnesis.types.HemomnesisError.Storage { message: "$e" } }
+let out: Vec<hemomnesis.types.MemoryDelta> = []
+for r in rows {
+out.push(hemomnesis.types.MemoryDelta {
+id: r.id.clone(),
+r#namespace: r.r#namespace.clone(),
+tags: r.tags.clone(),
+content: r.content.clone(),
+updated_at: r.updated_at,
+deleted: r.deleted != 0,
+})
+}
+out
+}
+
+priv layer MockRemoteSync(path: str, page_size: i64): hemomnesis.sync.RemoteSync
+needs { std.sys.Clock, std.sys.Fs, std.sys.Random }
+{
+fn pull_memory_deltas_page(page_token: str) -> hemomnesis.types.RemoteDeltaPage fails { hemomnesis.types.HemomnesisError } {
+let offset: i64 = if page_token == "" { 0 } else { std.num.parse_i64(page_token) ?? 0 }
+let fetch_limit = page_size + 1
+let rows = try {
+provide { sql.sqlite.Open(path.clone(), busy_ms: hemomnesis.store.SQLITE_BUSY_TIMEOUT_MS) } {
+sql.exec_script(MOCK_REMOTE_SCHEMA)?
+sql"SELECT id, namespace, tags, content, updated_at, deleted FROM remote_deltas ORDER BY id ASC LIMIT $fetch_limit OFFSET $offset"
+.query_as<RemoteDeltaRow>()?
+}
+} catch { e => fail hemomnesis.types.HemomnesisError.Sync { message: "$e" } }
+
+let has_more = rows.len().to_i64() > page_size
+let take_n: u64 = if has_more { page_size.to_u64() } else { rows.len() }
+let deltas: Vec<hemomnesis.types.MemoryDelta> = []
+let i: u64 = 0
+while i < take_n {
+let r = rows[i].clone()
+deltas.push(hemomnesis.types.MemoryDelta {
+id: r.id,
+r#namespace: r.r#namespace,
+tags: r.tags,
+content: r.content,
+updated_at: r.updated_at,
+deleted: r.deleted != 0,
+})
+i = i + 1
+}
+let next_token = if has_more { "${offset + page_size}" } else { "" }
+hemomnesis.types.RemoteDeltaPage {
+deltas,
+next_page_token: next_token,
+}
+}
+
+fn push_memory_delta(delta: hemomnesis.types.MemoryDelta) fails { hemomnesis.types.HemomnesisError } {
+try {
+provide { sql.sqlite.Open(path.clone(), busy_ms: hemomnesis.store.SQLITE_BUSY_TIMEOUT_MS) } {
+sql.exec_script(MOCK_REMOTE_SCHEMA)?
+let id = delta.id.clone()
+let ns = delta.r#namespace.clone()
+let tags = delta.tags.clone()
+let content = delta.content.clone()
+let ts = delta.updated_at
+let del_i64: i64 = if delta.deleted { 1 } else { 0 }
+let _ = sql"INSERT INTO remote_deltas(id, namespace, tags, content, updated_at, deleted) VALUES($id, $ns, $tags, $content, $ts, $del_i64) ON CONFLICT(id) DO UPDATE SET namespace = excluded.namespace, tags = excluded.tags, content = excluded.content, updated_at = excluded.updated_at, deleted = excluded.deleted".exec()?
+}
+} catch { e => fail hemomnesis.types.HemomnesisError.Sync { message: "$e" } }
+}
 }
 
 test "vault isolation invariant: secrets never enter vocab or encoded payload" {
@@ -790,6 +883,415 @@ hemomnesis.store.VaultStore.Sqlite("/idem_fresh_vault.db"),
 } {
 hemomnesis.store.MemoryStore.init()?
 hemomnesis.store.MemoryStore.init()?
+}
+}
+}
+
+test "local-vocab sync derives encoding locally from content without rewriting existing codes" {
+provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+let remote = "/sync_local_vocab_remote.db"
+init_mock_remote(remote.clone())?
+
+// Device A allocates local vocab: blood="0", alpha="1"
+provide {
+hemomnesis.store.MemoryStore.Sqlite("/sync_dev_a.db"),
+hemomnesis.store.VaultStore.Sqlite("/sync_vault_a.db"),
+MockRemoteSync(remote.clone(), 100),
+} {
+hemomnesis.store.MemoryStore.init()?
+hemomnesis.store.VaultStore.init()?
+let _ = hemomnesis.store.save("Blood alpha memória", "default", "a", true, "m_a1", 1000)?
+let va = hemomnesis.store.MemoryStore.load_vocab()?
+assert va.word_to_code.get_cloned("blood") == .Some("0")
+assert va.word_to_code.get_cloned("alpha") == .Some("1")
+
+let rep = hemomnesis.sync.sync_memories()?
+assert rep.memories_pushed == 1
+assert rep.tombstones_pushed == 0
+}
+
+// Device B independently allocates conflicting local vocab: zebra="0", blood="1"
+provide {
+hemomnesis.store.MemoryStore.Sqlite("/sync_dev_b.db"),
+hemomnesis.store.VaultStore.Sqlite("/sync_vault_b.db"),
+MockRemoteSync(remote.clone(), 100),
+} {
+hemomnesis.store.MemoryStore.init()?
+hemomnesis.store.VaultStore.init()?
+let _ = hemomnesis.store.save("Zebra blood revisão", "default", "b", true, "m_b1", 1100)?
+let vb_before = hemomnesis.store.MemoryStore.load_vocab()?
+assert vb_before.word_to_code.get_cloned("zebra") == .Some("0")
+assert vb_before.word_to_code.get_cloned("blood") == .Some("1")
+
+// Device B pulls m_a1 and pushes m_b1: existing codes MUST NOT change!
+let rep_b = hemomnesis.sync.sync_memories()?
+assert rep_b.memories_created == 1
+assert rep_b.memories_pushed == 1
+
+let vb_after = hemomnesis.store.MemoryStore.load_vocab()?
+assert vb_after.word_to_code.get_cloned("zebra") == .Some("0")
+assert vb_after.word_to_code.get_cloned("blood") == .Some("1")
+let alpha_code_b = vb_after.word_to_code.get_cloned("alpha") ?? ""
+let mem_code_b = vb_after.word_to_code.get_cloned("memoria") ?? ""
+assert alpha_code_b.len() > 0 && alpha_code_b != "0" && alpha_code_b != "1"
+
+// m_a1 on Device B was encoded locally using Device B's codes (blood="1", alpha=alpha_code_b, memoria=mem_code_b).
+let ma_on_b = hemomnesis.store.MemoryStore.get_memory("m_a1")?
+assert ma_on_b is .Some(_)
+if ma_on_b is .Some(m) {
+assert m.content == .Some("Blood alpha memória")
+assert m.encoded == "1 ${alpha_code_b} ${mem_code_b}"
+assert m.vocab_epoch == 0
+}
+
+// Local search works on Device B and returns faithful content from Device A.
+let hits_b = hemomnesis.store.search("alpha memoria", .None, 10)?
+assert hits_b.len() == 1
+assert hits_b[0].id == "m_a1"
+assert hits_b[0].text == "Blood alpha memória"
+}
+
+// Device A pulls m_b1: Device A keeps its own local codes (blood="0", alpha="1") and encodes m_b1 locally.
+provide {
+hemomnesis.store.MemoryStore.Sqlite("/sync_dev_a.db"),
+hemomnesis.store.VaultStore.Sqlite("/sync_vault_a.db"),
+MockRemoteSync(remote.clone(), 100),
+} {
+let rep_a2 = hemomnesis.sync.sync_memories()?
+assert rep_a2.memories_created == 1
+assert rep_a2.memories_pushed == 0
+assert rep_a2.deltas_ignored == 1
+
+let va_after = hemomnesis.store.MemoryStore.load_vocab()?
+assert va_after.word_to_code.get_cloned("blood") == .Some("0")
+assert va_after.word_to_code.get_cloned("alpha") == .Some("1")
+let zebra_code_a = va_after.word_to_code.get_cloned("zebra") ?? ""
+let rev_code_a = va_after.word_to_code.get_cloned("revisao") ?? ""
+
+let mb_on_a = hemomnesis.store.MemoryStore.get_memory("m_b1")?
+assert mb_on_a is .Some(_)
+if mb_on_a is .Some(m) {
+assert m.content == .Some("Zebra blood revisão")
+assert m.encoded == "${zebra_code_a} 0 ${rev_code_a}"
+}
+
+let hits_a = hemomnesis.store.search("zebra revisao", .None, 10)?
+assert hits_a.len() == 1
+assert hits_a[0].id == "m_b1"
+assert hits_a[0].text == "Zebra blood revisão"
+}
+}
+}
+
+test "sync delta apply creates, updates, keeps vault local, and is idempotent on re-apply" {
+provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+let remote = "/sync_upsert_remote.db"
+init_mock_remote(remote.clone())?
+
+let secret = "sk-proj-NeverSyncedSecret999"
+
+// Device A saves a memory containing a secret; secret goes to vault.db, placeholder stays in content.
+provide {
+hemomnesis.store.MemoryStore.Sqlite("/sync_up_a.db"),
+hemomnesis.store.VaultStore.Sqlite("/sync_up_va.db"),
+MockRemoteSync(remote.clone(), 100),
+} {
+hemomnesis.store.MemoryStore.init()?
+hemomnesis.store.VaultStore.init()?
+let _ = hemomnesis.store.save("Usar chave ${secret} na produção", "ops", "v1", true, "m_sec", 1000)?
+assert hemomnesis.store.VaultStore.count()? == 1
+let rep = hemomnesis.sync.sync_memories()?
+assert rep.memories_pushed == 1
+}
+
+// Verify remote delta holds {{v:...}} placeholder and NEVER the raw secret.
+let remote_rows = list_mock_remote(remote.clone())?
+assert remote_rows.len() == 1
+assert remote_rows[0].content.contains("{{v:")
+assert !remote_rows[0].content.contains(secret)
+
+// Device B pulls -> creates live memory locally with vault.db remaining empty.
+provide {
+hemomnesis.store.MemoryStore.Sqlite("/sync_up_b.db"),
+hemomnesis.store.VaultStore.Sqlite("/sync_up_vb.db"),
+MockRemoteSync(remote.clone(), 100),
+} {
+hemomnesis.store.MemoryStore.init()?
+hemomnesis.store.VaultStore.init()?
+let r1 = hemomnesis.sync.sync_memories()?
+assert r1.memories_created == 1
+assert r1.memories_updated == 0
+assert r1.deltas_ignored == 0
+assert hemomnesis.store.VaultStore.count()? == 0
+
+let hits1 = hemomnesis.store.search("producao", .Some("ops"), 10)?
+assert hits1.len() == 1
+assert hits1[0].text.contains("{{v:")
+assert !hits1[0].text.contains(secret)
+
+// Idempotent re-sync changes nothing and adds zero vocab entries.
+let vocab_before = hemomnesis.store.MemoryStore.list_vocab()?.len()
+let r2 = hemomnesis.sync.sync_memories()?
+assert r2.memories_created == 0
+assert r2.memories_updated == 0
+assert r2.tombstones_applied == 0
+assert r2.deltas_ignored == 1
+assert r2.memories_pushed == 0
+assert r2.tombstones_pushed == 0
+assert hemomnesis.store.MemoryStore.list_vocab()?.len() == vocab_before
+
+// Apply a strictly newer live update delta directly and verify update + idempotent re-apply.
+let updated_delta = hemomnesis.types.MemoryDelta {
+id: "m_sec",
+r#namespace: "ops",
+tags: "v2",
+content: "Nova configuração de deploy atualizada",
+updated_at: 2000,
+deleted: false,
+}
+assert hemomnesis.store.MemoryStore.apply_remote_delta(updated_delta.clone())? == hemomnesis.types.DeltaDecision.UpsertLive
+assert hemomnesis.store.MemoryStore.apply_remote_delta(updated_delta)? == hemomnesis.types.DeltaDecision.Ignore
+
+let hits2 = hemomnesis.store.search("deploy atualizada", .Some("ops"), 10)?
+assert hits2.len() == 1
+assert hits2[0].id == "m_sec"
+assert hits2[0].tags == "v2"
+assert hits2[0].text == "Nova configuração de deploy atualizada"
+}
+}
+}
+
+test "tombstones propagate deletion, block stale resurrection, and allow strictly newer revival" {
+provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+let remote = "/sync_tomb_remote.db"
+init_mock_remote(remote.clone())?
+
+// 1. Device A creates m_del at t=1000 and pushes.
+provide {
+hemomnesis.store.MemoryStore.Sqlite("/sync_tomb_a.db"),
+hemomnesis.store.VaultStore.Sqlite("/sync_tomb_va.db"),
+MockRemoteSync(remote.clone(), 100),
+} {
+hemomnesis.store.MemoryStore.init()?
+hemomnesis.store.VaultStore.init()?
+let _ = hemomnesis.store.save("Memória temporária para deletar", "default", "tmp", true, "m_del", 1000)?
+let r = hemomnesis.sync.sync_memories()?
+assert r.memories_pushed == 1
+}
+
+// 2. Device B pulls m_del; Stale Device C holds an unsynced live copy of m_del at t=1000 (and another test at t=2000).
+provide {
+hemomnesis.store.MemoryStore.Sqlite("/sync_tomb_b.db"),
+hemomnesis.store.VaultStore.Sqlite("/sync_tomb_vb.db"),
+MockRemoteSync(remote.clone(), 100),
+} {
+hemomnesis.store.MemoryStore.init()?
+hemomnesis.store.VaultStore.init()?
+let r = hemomnesis.sync.sync_memories()?
+assert r.memories_created == 1
+assert hemomnesis.store.MemoryStore.get_memory("m_del")? is .Some(_)
+}
+
+provide {
+hemomnesis.store.MemoryStore.Sqlite("/sync_tomb_stale_c.db"),
+hemomnesis.store.VaultStore.Sqlite("/sync_tomb_vc.db"),
+MockRemoteSync(remote.clone(), 100),
+} {
+hemomnesis.store.MemoryStore.init()?
+hemomnesis.store.VaultStore.init()?
+// Unsynced stale copy with same timestamp as tombstone (equal timestamp -> tombstone must win!).
+let _ = hemomnesis.store.save("Cópia obsoleta que não pode ressuscitar", "default", "stale", true, "m_del", 2000)?
+}
+
+// 3. Device A deletes m_del locally at t=2000 -> records unsynced tombstone, pushes tombstone.
+provide {
+hemomnesis.store.MemoryStore.Sqlite("/sync_tomb_a.db"),
+hemomnesis.store.VaultStore.Sqlite("/sync_tomb_va.db"),
+MockRemoteSync(remote.clone(), 100),
+} {
+assert hemomnesis.store.MemoryStore.delete_memory_at("m_del", 2000)?
+// Second delete returns false.
+assert !hemomnesis.store.MemoryStore.delete_memory_at("m_del", 2100)?
+// Live lookups hide tombstoned memory, while raw record and stats track the tombstone.
+assert hemomnesis.store.MemoryStore.get_memory("m_del")? is .None
+assert hemomnesis.store.MemoryStore.list_memories(.None, 10)?.len() == 0
+assert hemomnesis.store.search("temporaria deletar", .None, 10)?.len() == 0
+let raw = hemomnesis.store.MemoryStore.get_memory_record("m_del")?
+assert raw is .Some(_)
+if raw is .Some(rec) {
+assert rec.deleted == 1
+assert rec.synced == 0
+assert rec.updated_at == 2000
+assert rec.encoded == ""
+}
+let st = hemomnesis.store.MemoryStore.get_stats(0)?
+assert st.memory_count == 0
+assert st.tombstone_count == 1
+assert st.unsynced_count == 1
+
+let r_del = hemomnesis.sync.sync_memories()?
+assert r_del.tombstones_pushed == 1
+assert r_del.memories_pushed == 0
+}
+
+// 4. Device B syncs -> receives tombstone and deletes m_del locally.
+provide {
+hemomnesis.store.MemoryStore.Sqlite("/sync_tomb_b.db"),
+hemomnesis.store.VaultStore.Sqlite("/sync_tomb_vb.db"),
+MockRemoteSync(remote.clone(), 100),
+} {
+let r_b = hemomnesis.sync.sync_memories()?
+assert r_b.tombstones_applied == 1
+assert hemomnesis.store.MemoryStore.get_memory("m_del")? is .None
+assert hemomnesis.store.search("temporaria", .None, 10)?.len() == 0
+
+// Re-applying tombstone is idempotent.
+let r_b2 = hemomnesis.sync.sync_memories()?
+assert r_b2.tombstones_applied == 0
+assert r_b2.deltas_ignored == 1
+}
+
+// 5. Stale Device C syncs -> remote tombstone (t=2000) beats equal unsynced live copy (t=2000);
+//    Device C MUST NOT resurrect m_del locally or on remote!
+provide {
+hemomnesis.store.MemoryStore.Sqlite("/sync_tomb_stale_c.db"),
+hemomnesis.store.VaultStore.Sqlite("/sync_tomb_vc.db"),
+MockRemoteSync(remote.clone(), 100),
+} {
+let r_c = hemomnesis.sync.sync_memories()?
+assert r_c.tombstones_applied == 1
+assert r_c.memories_pushed == 0
+assert hemomnesis.store.MemoryStore.get_memory("m_del")? is .None
+
+// Direct stale delta (t=1000 and t=2000) is also blocked by local tombstone.
+let stale_older = hemomnesis.types.MemoryDelta {
+id: "m_del",
+r#namespace: "default",
+tags: "",
+content: "Tentativa antiga",
+updated_at: 1000,
+deleted: false,
+}
+let stale_equal = hemomnesis.types.MemoryDelta {
+id: "m_del",
+r#namespace: "default",
+tags: "",
+content: "Tentativa igual",
+updated_at: 2000,
+deleted: false,
+}
+assert hemomnesis.store.MemoryStore.apply_remote_delta(stale_older)? == hemomnesis.types.DeltaDecision.Ignore
+assert hemomnesis.store.MemoryStore.apply_remote_delta(stale_equal)? == hemomnesis.types.DeltaDecision.Ignore
+assert hemomnesis.store.MemoryStore.get_memory("m_del")? is .None
+
+// Strictly newer save (t=2001 > 2000) revives the ID cleanly and propagates.
+let revived = hemomnesis.store.save("Memória revivida com timestamp novo", "default", "rev", true, "m_del", 2001)?
+assert revived.text == "Memória revivida com timestamp novo"
+let r_rev = hemomnesis.sync.sync_memories()?
+assert r_rev.memories_pushed == 1
+}
+
+// 6. Device A syncs and receives the strictly newer revival.
+provide {
+hemomnesis.store.MemoryStore.Sqlite("/sync_tomb_a.db"),
+hemomnesis.store.VaultStore.Sqlite("/sync_tomb_va.db"),
+MockRemoteSync(remote.clone(), 100),
+} {
+let r_a = hemomnesis.sync.sync_memories()?
+assert r_a.memories_updated == 1
+let hits = hemomnesis.store.search("revivida", .None, 10)?
+assert hits.len() == 1
+assert hits[0].id == "m_del"
+assert hits[0].text == "Memória revivida com timestamp novo"
+}
+}
+}
+
+test "sync follows nextPageToken pagination across multiple pages" {
+provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+let remote = "/sync_page_remote.db"
+init_mock_remote(remote.clone())?
+
+// Populate 5 remote records (4 live + 1 tombstone) via Device A.
+provide {
+hemomnesis.store.MemoryStore.Sqlite("/sync_page_a.db"),
+hemomnesis.store.VaultStore.Sqlite("/sync_page_va.db"),
+MockRemoteSync(remote.clone(), 2),
+} {
+hemomnesis.store.MemoryStore.init()?
+hemomnesis.store.VaultStore.init()?
+let _ = hemomnesis.store.save("Item paginado um", "pg", "", true, "m_p1", 100)?
+let _ = hemomnesis.store.save("Item paginado dois", "pg", "", true, "m_p2", 101)?
+let _ = hemomnesis.store.save("Item paginado tres", "pg", "", true, "m_p3", 102)?
+let _ = hemomnesis.store.save("Item paginado quatro", "pg", "", true, "m_p4", 103)?
+let _ = hemomnesis.store.save("Item paginado cinco", "pg", "", true, "m_p5", 104)?
+assert hemomnesis.store.MemoryStore.delete_memory_at("m_p3", 200)?
+
+let r_push = hemomnesis.sync.sync_memories()?
+assert r_push.memories_pushed == 4
+assert r_push.tombstones_pushed == 1
+}
+
+// Device B pulls with page_size = 2 -> must traverse 3 pages (2 + 2 + 1).
+provide {
+hemomnesis.store.MemoryStore.Sqlite("/sync_page_b.db"),
+hemomnesis.store.VaultStore.Sqlite("/sync_page_vb.db"),
+MockRemoteSync(remote.clone(), 2),
+} {
+hemomnesis.store.MemoryStore.init()?
+hemomnesis.store.VaultStore.init()?
+let r_pull = hemomnesis.sync.sync_memories()?
+assert r_pull.pages_pulled == 3
+assert r_pull.deltas_pulled == 5
+assert r_pull.memories_created == 4
+assert r_pull.tombstones_applied == 1
+assert r_pull.memories_pushed == 0
+assert r_pull.tombstones_pushed == 0
+
+let all_live = hemomnesis.store.MemoryStore.list_memories(.Some("pg"), 20)?
+assert all_live.len() == 4
+assert hemomnesis.store.MemoryStore.get_memory("m_p3")? is .None
+assert hemomnesis.store.MemoryStore.get_memory_record("m_p3")? is .Some(_)
+assert hemomnesis.store.search("quatro", .Some("pg"), 10)?.len() == 1
+}
+}
+}
+
+test "legacy database without deleted column migrates idempotently and supports tombstone delete" {
+provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+// Legacy DB having content column (from faithful-content) but NO deleted column.
+provide { sql.sqlite.Open("/legacy_no_del.db", busy_ms: hemomnesis.store.SQLITE_BUSY_TIMEOUT_MS) } {
+sql.exec_script(r#"
+CREATE TABLE vocab (code TEXT PRIMARY KEY, word TEXT UNIQUE NOT NULL, seq INTEGER UNIQUE NOT NULL, is_canonical INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE memories (id TEXT PRIMARY KEY, namespace TEXT NOT NULL, tags TEXT NOT NULL, encoded TEXT NOT NULL, content TEXT, raw_bytes INTEGER NOT NULL, encoded_bytes INTEGER NOT NULL, vocab_epoch INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL, synced INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+INSERT INTO meta(key, value) VALUES('vocab_epoch', '0');
+INSERT INTO vocab(code, word, seq, is_canonical) VALUES('0', 'legado', 0, 0);
+INSERT INTO memories(id, namespace, tags, encoded, content, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced) VALUES('m_leg', 'default', '', '0', 'Legado preservado', 17, 1, 0, 500, 1);
+"#)?
+}
+
+provide {
+hemomnesis.store.MemoryStore.Sqlite("/legacy_no_del.db"),
+hemomnesis.store.VaultStore.Sqlite("/legacy_no_del_v.db"),
+} {
+// Pre-init read works cleanly on DB without deleted column.
+let pre = hemomnesis.store.search("legado", .None, 10)?
+assert pre.len() == 1
+assert pre[0].text == "Legado preservado"
+
+// Repeated init() migrations are idempotent.
+hemomnesis.store.MemoryStore.init()?
+hemomnesis.store.MemoryStore.init()?
+
+// Deleting migrated row creates an unsynced tombstone.
+assert hemomnesis.store.MemoryStore.delete_memory_at("m_leg", 900)?
+assert hemomnesis.store.MemoryStore.get_memory("m_leg")? is .None
+let unsynced = hemomnesis.store.MemoryStore.list_unsynced_memories()?
+assert unsynced.len() == 1
+assert unsynced[0].id == "m_leg"
+assert unsynced[0].deleted == 1
+assert unsynced[0].updated_at == 900
 }
 }
 }

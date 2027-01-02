@@ -31,9 +31,9 @@ return false
 true
 }
 
-/// A single bidirectional mapping in the dynamic Base62 vocabulary.
-/// is_canonical == 1 means the code matches the user's Firebase canonical table.
-/// is_canonical == 0 means the code was allocated offline and will be remapped on sync.
+/// A single bidirectional mapping in the local Base62 vocabulary.
+/// Vocabulary codes are strictly local per device (never synced across devices).
+/// `is_canonical` is retained only for backwards compatibility with legacy SQLite schemas.
 @derive(sql.Row, std.Json, Eq, Show)
 pub struct VocabEntry {
 pub code: str,
@@ -71,11 +71,13 @@ idx
 }
 
 /// A compact memory stored in memory.db.
-/// encoded holds space-separated Base62 word codes plus vault placeholders ({{v:...}}).
+/// encoded holds space-separated local Base62 word codes plus vault placeholders ({{v:...}}).
 /// Example: "0 1 2 {{v:k0}} 3 Z 10"
 /// content holds the original sanitized text (accents, stopwords, punctuation, and
 /// word order preserved; secrets replaced by {{v:...}} placeholders), or None for
 /// legacy rows created before faithful content storage.
+/// deleted == 1 marks a local or synced deletion tombstone so deletes propagate and
+/// stale replicas cannot resurrect deleted memories.
 @derive(sql.Row, std.Json, Eq, Show)
 pub struct MemoryRecord {
 pub id: str,
@@ -88,6 +90,7 @@ pub encoded_bytes: i64,
 pub vocab_epoch: i64 = 0,
 pub updated_at: i64 = 0,
 pub synced: i64 = 0,
+pub deleted: i64 = 0,
 }
 
 /// Human/LLM-readable memory with internal encoding metadata, returned by store
@@ -138,8 +141,7 @@ score: m.score,
 }
 
 /// Non-convertible or sensitive item stored exclusively in vault.db.
-/// Kept physically isolated from memory.db and never sent to Firebase unless
-/// the user explicitly passes --sync-vault.
+/// Kept physically isolated from memory.db and NEVER synced to Firebase.
 @derive(sql.Row, std.Json, Eq, Show)
 pub struct VaultEntry {
 pub id: str,
@@ -149,6 +151,8 @@ pub created_at: i64 = 0,
 }
 
 /// Aggregate compression and synchronization statistics.
+/// `vocab_epoch` and `uncanonical_vocab_count` are always 0 because vocabulary
+/// encoding is strictly local (fields kept for JSON compatibility).
 @derive(std.Json, Eq, Show)
 pub struct MemoryStats {
 pub memory_count: i64,
@@ -160,6 +164,7 @@ pub saved_percent: i64,
 pub vocab_epoch: i64,
 pub unsynced_count: i64,
 pub uncanonical_vocab_count: i64,
+pub tombstone_count: i64 = 0,
 }
 
 /// Runtime configuration resolved from environment variables or CLI flags.
@@ -174,23 +179,111 @@ pub firebase_token: Option<str> = .None,
 pub firebase_uid: Option<str> = .None,
 }
 
+/// A single memory delta exchanged during Firestore synchronization.
+/// Base62 vocabulary codes and vault secrets are NEVER sent over the wire:
+/// `content` holds faithful sanitized text (with `{{v:<id>}}` placeholders) for live
+/// memories, or "" for tombstones (`deleted == true`).
+@derive(std.Json, Eq, Show)
+pub struct MemoryDelta {
+pub id: str,
+pub r#namespace: str,
+pub tags: str,
+pub content: str,
+pub updated_at: i64,
+pub deleted: bool = false,
+}
+
+/// One paginated batch of remote memory deltas returned by Firestore.
+@derive(std.Json, Eq, Show)
+pub struct RemoteDeltaPage {
+pub deltas: Vec<MemoryDelta>,
+pub next_page_token: str = "",
+}
+
+/// Outcome of reconciling an incoming remote MemoryDelta against local state.
+@derive(Eq, Show)
+pub enum DeltaDecision {
+/// No local record existed; insert a new live memory encoded with local vocab.
+CreateLive,
+/// Replace an older live memory or revive a strictly older tombstone,
+/// deriving the local Base62 encoding from `delta.content`.
+UpsertLive,
+/// Record a tombstone (deleting a live memory, storing an unseen tombstone,
+/// or advancing an older tombstone's timestamp).
+ApplyTombstone,
+/// Remote delta is older, blocked by a tombstone, or identical to local state.
+Ignore,
+}
+
+/// Pure conflict-resolution rule for applying a remote MemoryDelta against local state:
+///
+///   - No local record:
+///       * remote.deleted == true  -> ApplyTombstone
+///       * remote.deleted == false -> CreateLive
+///   - Local live vs Remote live:
+///       * remote.updated_at > local.updated_at  -> UpsertLive
+///       * remote.updated_at <= local.updated_at -> Ignore (idempotent on re-apply)
+///   - Local live vs Remote tombstone:
+///       * remote.updated_at >= local.updated_at -> ApplyTombstone
+///         (tombstone wins over older OR equal live updates)
+///       * remote.updated_at < local.updated_at  -> Ignore
+///         (strictly newer local live save beats older tombstone)
+///   - Local tombstone vs Remote live:
+///       * remote.updated_at > local.updated_at  -> UpsertLive
+///         (only a strictly newer live save of the same id may revive)
+///       * remote.updated_at <= local.updated_at -> Ignore
+///         (tombstone blocks resurrection from stale or equal replicas)
+///   - Local tombstone vs Remote tombstone:
+///       * remote.updated_at > local.updated_at  -> ApplyTombstone (advance timestamp)
+///       * remote.updated_at <= local.updated_at -> Ignore (idempotent)
+pub fn decide_delta(local: Option<MemoryDelta>, remote: MemoryDelta) -> DeltaDecision {
+match local {
+.None => {
+if remote.deleted {
+DeltaDecision.ApplyTombstone
+} else {
+DeltaDecision.CreateLive
+}
+}
+.Some(loc) => {
+if !loc.deleted && !remote.deleted {
+if remote.updated_at > loc.updated_at {
+DeltaDecision.UpsertLive
+} else {
+DeltaDecision.Ignore
+}
+} else if !loc.deleted && remote.deleted {
+if remote.updated_at >= loc.updated_at {
+DeltaDecision.ApplyTombstone
+} else {
+DeltaDecision.Ignore
+}
+} else if loc.deleted && !remote.deleted {
+if remote.updated_at > loc.updated_at {
+DeltaDecision.UpsertLive
+} else {
+DeltaDecision.Ignore
+}
+} else {
+if remote.updated_at > loc.updated_at {
+DeltaDecision.ApplyTombstone
+} else {
+DeltaDecision.Ignore
+}
+}
+}
+}
+}
+
 /// Summary returned after running hemomnesis sync (or memory_sync MCP tool).
 @derive(std.Json, Eq, Show)
 pub struct SyncReport {
-pub remote_vocab_pulled: i64,
-pub new_words_allocated: i64,
-pub local_codes_remapped: i64,
-pub local_memories_reencoded: i64,
+pub pages_pulled: i64,
+pub deltas_pulled: i64,
+pub memories_created: i64,
+pub memories_updated: i64,
+pub tombstones_applied: i64,
+pub deltas_ignored: i64,
 pub memories_pushed: i64,
-pub memories_pulled: i64,
-pub vault_entries_synced: i64,
-pub new_vocab_epoch: i64,
-pub retries: i64,
-}
-
-/// Remote canonical dictionary entry fetched from Firebase Firestore.
-@derive(std.Json, Eq, Show)
-pub struct RemoteVocabSnapshot {
-pub entries: Vec<VocabEntry>,
-pub epoch: i64,
+pub tombstones_pushed: i64,
 }

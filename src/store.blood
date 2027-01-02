@@ -1,6 +1,6 @@
 namespace hemomnesis.store
 
-/// Service boundary for memory.db (Base62 vocabulary + encoded memories + sync metadata).
+/// Service boundary for memory.db (local Base62 vocabulary + encoded memories + tombstones).
 /// By keeping this a Blood service, tests can run in memory without touching disk.
 pub service MemoryStore {
 fn init() fails { hemomnesis.types.HemomnesisError }
@@ -15,27 +15,26 @@ raw_bytes: i64,
 strip_stopwords: bool,
 now_ts: i64,
 ) -> hemomnesis.types.DecodedMemory fails { hemomnesis.types.HemomnesisError }
-fn upsert_remote_memory(record: hemomnesis.types.MemoryRecord) fails { hemomnesis.types.HemomnesisError }
-fn mark_memories_synced(ids: Vec<str>) fails { hemomnesis.types.HemomnesisError }
+/// Applies a single remote memory delta atomically using the tombstone/LWW rule.
+/// Live deltas are encoded locally using the device's own Base62 vocabulary.
+fn apply_remote_delta(delta: hemomnesis.types.MemoryDelta) -> hemomnesis.types.DeltaDecision fails { hemomnesis.types.HemomnesisError }
+fn mark_deltas_synced(deltas: Vec<hemomnesis.types.MemoryDelta>) fails { hemomnesis.types.HemomnesisError }
+/// Returns a live (non-deleted) memory by ID.
 fn get_memory(id: str) -> Option<hemomnesis.types.MemoryRecord> fails { hemomnesis.types.HemomnesisError }
+/// Returns a memory record by ID including tombstones (`deleted == 1`).
+fn get_memory_record(id: str) -> Option<hemomnesis.types.MemoryRecord> fails { hemomnesis.types.HemomnesisError }
 fn list_memories(ns: Option<str>, limit: i64) -> Vec<hemomnesis.types.MemoryRecord> fails { hemomnesis.types.HemomnesisError }
+/// Lists all unsynced records (`synced == 0`), including both live memories and tombstones.
 fn list_unsynced_memories() -> Vec<hemomnesis.types.MemoryRecord> fails { hemomnesis.types.HemomnesisError }
+/// Soft-deletes a live memory by recording a tombstone at the current clock time.
 fn delete_memory(id: str) -> bool fails { hemomnesis.types.HemomnesisError }
-fn get_vocab_epoch() -> i64 fails { hemomnesis.types.HemomnesisError }
+/// Soft-deletes a live memory by recording a tombstone at an explicit timestamp (ms).
+fn delete_memory_at(id: str, now_ts: i64) -> bool fails { hemomnesis.types.HemomnesisError }
 fn get_stats(vault_count: i64) -> hemomnesis.types.MemoryStats fails { hemomnesis.types.HemomnesisError }
-
-/// Atomically replaces the local vocabulary with the canonical Firebase vocabulary
-/// and re-encodes ALL local memories using remap (local_code -> canonical_code).
-/// Returns the number of local memories whose encoded payload was rewritten.
-fn reencode_all(
-canonical_vocab: Vec<hemomnesis.types.VocabEntry>,
-remap: Map<str, str>,
-new_epoch: i64,
-) -> i64 fails { hemomnesis.types.HemomnesisError }
 }
 
 /// Separate service boundary for vault.db (emails, API keys, URLs, secrets, complex data).
-/// Physically separated from memory.db so backups or syncs of memories never expose secrets.
+/// Physically separated from memory.db and NEVER synced over the network.
 pub service VaultStore {
 fn init() fails { hemomnesis.types.HemomnesisError }
 fn put_entries(entries: Vec<hemomnesis.types.VaultEntry>) fails { hemomnesis.types.HemomnesisError }
@@ -63,7 +62,8 @@ raw_bytes INTEGER NOT NULL,
 encoded_bytes INTEGER NOT NULL,
 vocab_epoch INTEGER NOT NULL DEFAULT 0,
 updated_at INTEGER NOT NULL,
-synced INTEGER NOT NULL DEFAULT 0
+synced INTEGER NOT NULL DEFAULT 0,
+deleted INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_memories_ns ON memories(namespace);
 CREATE INDEX IF NOT EXISTS idx_memories_synced ON memories(synced);
@@ -88,22 +88,34 @@ created_at INTEGER NOT NULL
 priv struct CountRow { pub c: i64 }
 
 @derive(sql.Row)
-priv struct MetaRow { pub value: str }
-
-@derive(sql.Row)
 priv struct ByteSumRow { pub raw_sum: i64, pub enc_sum: i64 }
 
 @derive(sql.Row)
 priv struct TableInfoRow { pub name: str }
 
-priv fn has_content_column() -> bool needs { sql.Db } fails { sql.Error } {
+@derive(sql.Row)
+priv struct MemoryStateRow {
+pub id: str,
+pub updated_at: i64,
+pub deleted: i64,
+}
+
+priv fn has_column(col_name: str) -> bool needs { sql.Db } fails { sql.Error } {
 let cols = sql"PRAGMA table_info(memories)".query_as<TableInfoRow>()?
 for col in cols {
-if col.name == "content" {
+if col.name == col_name {
 return true
 }
 }
 false
+}
+
+priv fn has_content_column() -> bool needs { sql.Db } fails { sql.Error } {
+has_column("content")?
+}
+
+priv fn has_deleted_column() -> bool needs { sql.Db } fails { sql.Error } {
+has_column("deleted")?
 }
 
 priv fn ensure_content_column() needs { sql.Db } fails { sql.Error } {
@@ -122,6 +134,112 @@ sql.Db.commit(tx_id)?
 let _ = try { sql.Db.rollback(tx_id)? } catch { _ => () }
 fail e
 } }
+}
+
+priv fn ensure_deleted_column() needs { sql.Db } fails { sql.Error } {
+if has_deleted_column()? {
+let _ = sql"CREATE INDEX IF NOT EXISTS idx_memories_deleted ON memories(deleted)".exec()?
+return
+}
+let tx_id = sql.Db.begin(sql.TxMode.Immediate)?
+try {
+provide { sql.InTx(tx_id) } {
+if !has_deleted_column()? {
+let _ = sql"ALTER TABLE memories ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0".exec()?
+}
+let _ = sql"CREATE INDEX IF NOT EXISTS idx_memories_deleted ON memories(deleted)".exec()?
+}
+sql.Db.commit(tx_id)?
+} catch { e => {
+let _ = try { sql.Db.rollback(tx_id)? } catch { _ => () }
+fail e
+} }
+}
+
+priv fn select_record_by_id(
+id: str,
+include_deleted: bool,
+) -> Option<hemomnesis.types.MemoryRecord> needs { sql.Db } fails { sql.Error } {
+let has_c = has_content_column()?
+let has_d = has_deleted_column()?
+let rows = if has_c && has_d {
+if include_deleted {
+sql"SELECT id, namespace, tags, encoded, content, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced, deleted FROM memories WHERE id = $id LIMIT 1"
+.query_as<hemomnesis.types.MemoryRecord>()?
+} else {
+sql"SELECT id, namespace, tags, encoded, content, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced, deleted FROM memories WHERE id = $id AND deleted = 0 LIMIT 1"
+.query_as<hemomnesis.types.MemoryRecord>()?
+}
+} else if !has_c && has_d {
+if include_deleted {
+sql"SELECT id, namespace, tags, encoded, NULL AS content, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced, deleted FROM memories WHERE id = $id LIMIT 1"
+.query_as<hemomnesis.types.MemoryRecord>()?
+} else {
+sql"SELECT id, namespace, tags, encoded, NULL AS content, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced, deleted FROM memories WHERE id = $id AND deleted = 0 LIMIT 1"
+.query_as<hemomnesis.types.MemoryRecord>()?
+}
+} else if has_c && !has_d {
+sql"SELECT id, namespace, tags, encoded, content, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced, 0 AS deleted FROM memories WHERE id = $id LIMIT 1"
+.query_as<hemomnesis.types.MemoryRecord>()?
+} else {
+sql"SELECT id, namespace, tags, encoded, NULL AS content, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced, 0 AS deleted FROM memories WHERE id = $id LIMIT 1"
+.query_as<hemomnesis.types.MemoryRecord>()?
+}
+if rows.len() == 0 { .None } else { .Some(rows[0].clone()) }
+}
+
+priv fn select_live_memories(
+ns: Option<str>,
+limit: i64,
+) -> Vec<hemomnesis.types.MemoryRecord> needs { sql.Db } fails { sql.Error } {
+let has_c = has_content_column()?
+let has_d = has_deleted_column()?
+match ns {
+.Some(ns_filter) => if has_c && has_d {
+sql"SELECT id, namespace, tags, encoded, content, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced, deleted FROM memories WHERE namespace = $ns_filter AND deleted = 0 ORDER BY updated_at DESC, rowid DESC LIMIT $limit"
+.query_as<hemomnesis.types.MemoryRecord>()?
+} else if !has_c && has_d {
+sql"SELECT id, namespace, tags, encoded, NULL AS content, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced, deleted FROM memories WHERE namespace = $ns_filter AND deleted = 0 ORDER BY updated_at DESC, rowid DESC LIMIT $limit"
+.query_as<hemomnesis.types.MemoryRecord>()?
+} else if has_c && !has_d {
+sql"SELECT id, namespace, tags, encoded, content, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced, 0 AS deleted FROM memories WHERE namespace = $ns_filter ORDER BY updated_at DESC, rowid DESC LIMIT $limit"
+.query_as<hemomnesis.types.MemoryRecord>()?
+} else {
+sql"SELECT id, namespace, tags, encoded, NULL AS content, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced, 0 AS deleted FROM memories WHERE namespace = $ns_filter ORDER BY updated_at DESC, rowid DESC LIMIT $limit"
+.query_as<hemomnesis.types.MemoryRecord>()?
+}
+.None => if has_c && has_d {
+sql"SELECT id, namespace, tags, encoded, content, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced, deleted FROM memories WHERE deleted = 0 ORDER BY updated_at DESC, rowid DESC LIMIT $limit"
+.query_as<hemomnesis.types.MemoryRecord>()?
+} else if !has_c && has_d {
+sql"SELECT id, namespace, tags, encoded, NULL AS content, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced, deleted FROM memories WHERE deleted = 0 ORDER BY updated_at DESC, rowid DESC LIMIT $limit"
+.query_as<hemomnesis.types.MemoryRecord>()?
+} else if has_c && !has_d {
+sql"SELECT id, namespace, tags, encoded, content, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced, 0 AS deleted FROM memories ORDER BY updated_at DESC, rowid DESC LIMIT $limit"
+.query_as<hemomnesis.types.MemoryRecord>()?
+} else {
+sql"SELECT id, namespace, tags, encoded, NULL AS content, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced, 0 AS deleted FROM memories ORDER BY updated_at DESC, rowid DESC LIMIT $limit"
+.query_as<hemomnesis.types.MemoryRecord>()?
+}
+}
+}
+
+priv fn select_unsynced_records() -> Vec<hemomnesis.types.MemoryRecord> needs { sql.Db } fails { sql.Error } {
+let has_c = has_content_column()?
+let has_d = has_deleted_column()?
+if has_c && has_d {
+sql"SELECT id, namespace, tags, encoded, content, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced, deleted FROM memories WHERE synced = 0 ORDER BY updated_at ASC"
+.query_as<hemomnesis.types.MemoryRecord>()?
+} else if !has_c && has_d {
+sql"SELECT id, namespace, tags, encoded, NULL AS content, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced, deleted FROM memories WHERE synced = 0 ORDER BY updated_at ASC"
+.query_as<hemomnesis.types.MemoryRecord>()?
+} else if has_c && !has_d {
+sql"SELECT id, namespace, tags, encoded, content, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced, 0 AS deleted FROM memories WHERE synced = 0 ORDER BY updated_at ASC"
+.query_as<hemomnesis.types.MemoryRecord>()?
+} else {
+sql"SELECT id, namespace, tags, encoded, NULL AS content, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced, 0 AS deleted FROM memories WHERE synced = 0 ORDER BY updated_at ASC"
+.query_as<hemomnesis.types.MemoryRecord>()?
+}
 }
 
 /// Returns faithful sanitized content when present and non-empty, falling back
@@ -167,6 +285,30 @@ priv fn map_sql_err(e: sql.Error) -> hemomnesis.types.HemomnesisError {
 hemomnesis.types.HemomnesisError.Storage { message: "$e" }
 }
 
+priv fn delete_in_db(id: str, now_ts: i64) -> bool needs { sql.Db } fails { sql.Error } {
+ensure_deleted_column()?
+let tx_id = sql.Db.begin(sql.TxMode.Immediate)?
+try {
+let deleted = provide { sql.InTx(tx_id) } {
+let rows = sql"SELECT id, updated_at, deleted FROM memories WHERE id = $id LIMIT 1"
+.query_as<MemoryStateRow>()?
+if rows.len() == 0 || rows[0].deleted != 0 {
+false
+} else {
+let existing_ts = rows[0].updated_at
+let tombstone_ts = if now_ts >= existing_ts { now_ts } else { existing_ts }
+let _ = sql"UPDATE memories SET deleted = 1, tags = '', encoded = '', content = '', raw_bytes = 0, encoded_bytes = 0, updated_at = $tombstone_ts, synced = 0 WHERE id = $id AND deleted = 0".exec()?
+true
+}
+}
+sql.Db.commit(tx_id)?
+deleted
+} catch { e => {
+let _ = try { sql.Db.rollback(tx_id)? } catch { _ => () }
+fail e
+} }
+}
+
 // ---------------------------------------------------------------------------
 // SQLite-backed layer for memory.db
 // ---------------------------------------------------------------------------
@@ -178,6 +320,7 @@ sql.sqlite.Sqlite.pragma_exec("journal_mode = WAL")?
 sql.sqlite.Sqlite.pragma_exec("busy_timeout = 5000")?
 sql.exec_script(MEMORY_SCHEMA)?
 ensure_content_column()?
+ensure_deleted_column()?
 } } catch { e => fail map_sql_err(e) }
 }
 
@@ -206,6 +349,8 @@ strip_stopwords: bool,
 now_ts: i64,
 ) -> hemomnesis.types.DecodedMemory fails { hemomnesis.types.HemomnesisError } {
 try { provide { sql.sqlite.Open(path.clone(), sqlite_open_options()) } {
+ensure_content_column()?
+ensure_deleted_column()?
 let tx_id = sql.Db.begin(sql.TxMode.Immediate)?
 try {
 let decoded = provide { sql.InTx(tx_id) } {
@@ -213,18 +358,13 @@ let entries = sql"SELECT code, word, seq, is_canonical FROM vocab ORDER BY seq A
 .query_as<hemomnesis.types.VocabEntry>()?
 let vocab = hemomnesis.types.VocabIndex.from_entries(entries)
 
-let epoch_rows = sql"SELECT value FROM meta WHERE key = 'vocab_epoch' LIMIT 1"
-.query_as<MetaRow>()?
-let epoch = if epoch_rows.len() == 0 { 0 } else { std.num.parse_i64(epoch_rows[0].value) ?? 0 }
-
 let out = hemomnesis.codec.encode_sanitized(sanitized_text.clone(), mut vocab, strip_stopwords, false)
 
 for v in out.new_vocab {
 let code = v.code
 let word = v.word
 let seq = v.seq
-let is_can = v.is_canonical
-let _ = sql"INSERT INTO vocab(code, word, seq, is_canonical) VALUES($code, $word, $seq, $is_can)".exec()?
+let _ = sql"INSERT INTO vocab(code, word, seq, is_canonical) VALUES($code, $word, $seq, 0)".exec()?
 }
 
 let mem_id = id.clone()
@@ -234,7 +374,17 @@ let encoded = out.encoded.clone()
 let mem_content = sanitized_text.clone()
 let enc_b = out.encoded.len().to_i64()
 let ts = now_ts
-let _ = sql"INSERT INTO memories(id, namespace, tags, encoded, content, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced) VALUES($mem_id, $ns, $mem_tags, $encoded, $mem_content, $raw_bytes, $enc_b, $epoch, $ts, 0)".exec()?
+
+// A strictly newer save of an existing tombstoned ID may revive it;
+// live IDs or older/equal timestamps still hit PRIMARY KEY failure and roll back.
+let existing_rows = sql"SELECT id, updated_at, deleted FROM memories WHERE id = $mem_id LIMIT 1"
+.query_as<MemoryStateRow>()?
+let revive_tombstone = existing_rows.len() > 0 && existing_rows[0].deleted != 0 && ts > existing_rows[0].updated_at
+if revive_tombstone {
+let _ = sql"UPDATE memories SET namespace = $ns, tags = $mem_tags, encoded = $encoded, content = $mem_content, raw_bytes = $raw_bytes, encoded_bytes = $enc_b, vocab_epoch = 0, updated_at = $ts, synced = 0, deleted = 0 WHERE id = $mem_id".exec()?
+} else {
+let _ = sql"INSERT INTO memories(id, namespace, tags, encoded, content, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced, deleted) VALUES($mem_id, $ns, $mem_tags, $encoded, $mem_content, $raw_bytes, $enc_b, 0, $ts, 0, 0)".exec()?
+}
 
 hemomnesis.types.DecodedMemory {
 id: id.clone(),
@@ -244,7 +394,7 @@ text: resolve_text(.Some(sanitized_text.clone()), out.encoded.clone(), vocab),
 encoded: out.encoded.clone(),
 raw_bytes,
 encoded_bytes: enc_b,
-vocab_epoch: epoch,
+vocab_epoch: 0,
 updated_at: now_ts,
 score: 0.0,
 }
@@ -258,28 +408,120 @@ fail e
 } } catch { e => fail map_sql_err(e) }
 }
 
-fn upsert_remote_memory(record: hemomnesis.types.MemoryRecord) fails { hemomnesis.types.HemomnesisError } {
+fn apply_remote_delta(delta: hemomnesis.types.MemoryDelta) -> hemomnesis.types.DeltaDecision fails { hemomnesis.types.HemomnesisError } {
+if !delta.deleted && !hemomnesis.types.is_valid_namespace(delta.r#namespace.clone()) {
+fail hemomnesis.types.HemomnesisError.InvalidNamespace { input: delta.r#namespace.clone() }
+}
 try { provide { sql.sqlite.Open(path.clone(), sqlite_open_options()) } {
-let id = record.id
-let ns = record.r#namespace
-let tags = record.tags
-let encoded = record.encoded
-let content = record.content
-let raw_b = record.raw_bytes
-let enc_b = record.encoded_bytes
-let epoch = record.vocab_epoch
-let ts = record.updated_at
-let _ = sql"INSERT INTO memories(id, namespace, tags, encoded, content, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced) VALUES($id, $ns, $tags, $encoded, $content, $raw_b, $enc_b, $epoch, $ts, 1) ON CONFLICT(id) DO UPDATE SET namespace=excluded.namespace, tags=excluded.tags, encoded=excluded.encoded, content=COALESCE(excluded.content, memories.content), raw_bytes=excluded.raw_bytes, encoded_bytes=excluded.encoded_bytes, vocab_epoch=excluded.vocab_epoch, updated_at=excluded.updated_at, synced=1 WHERE excluded.updated_at >= memories.updated_at".exec()?
+ensure_content_column()?
+ensure_deleted_column()?
+let tx_id = sql.Db.begin(sql.TxMode.Immediate)?
+try {
+let decision = provide { sql.InTx(tx_id) } {
+let existing = select_record_by_id(delta.id.clone(), true)?
+let local_delta: Option<hemomnesis.types.MemoryDelta> = match existing.clone() {
+.None => .None
+.Some(ex) => {
+if ex.deleted != 0 {
+.Some(hemomnesis.types.MemoryDelta {
+id: ex.id.clone(),
+r#namespace: ex.r#namespace.clone(),
+tags: "",
+content: "",
+updated_at: ex.updated_at,
+deleted: true,
+})
+} else {
+let loc_content = match ex.content.clone() {
+.Some(c) => if c.len() > 0 { c.clone() } else {
+let v_rows = sql"SELECT code, word, seq, is_canonical FROM vocab ORDER BY seq ASC"
+.query_as<hemomnesis.types.VocabEntry>()?
+hemomnesis.codec.decode(ex.encoded.clone(), hemomnesis.types.VocabIndex.from_entries(v_rows))
+}
+.None => {
+let v_rows = sql"SELECT code, word, seq, is_canonical FROM vocab ORDER BY seq ASC"
+.query_as<hemomnesis.types.VocabEntry>()?
+hemomnesis.codec.decode(ex.encoded.clone(), hemomnesis.types.VocabIndex.from_entries(v_rows))
+}
+}
+.Some(hemomnesis.types.MemoryDelta {
+id: ex.id.clone(),
+r#namespace: ex.r#namespace.clone(),
+tags: ex.tags.clone(),
+content: loc_content,
+updated_at: ex.updated_at,
+deleted: false,
+})
+}
+}
+}
+
+let dec = hemomnesis.types.decide_delta(local_delta.clone(), delta.clone())
+match dec {
+hemomnesis.types.DeltaDecision.Ignore => {
+// If local was unsynced with the exact same state already on remote, mark synced
+// without mutating any data so we avoid redundant pushes on re-sync.
+if existing is .Some(ex) && ex.synced == 0 && local_delta == .Some(delta.clone()) {
+let id = delta.id.clone()
+let _ = sql"UPDATE memories SET synced = 1 WHERE id = $id".exec()?
+}
+}
+hemomnesis.types.DeltaDecision.CreateLive | hemomnesis.types.DeltaDecision.UpsertLive => {
+// Derive Base62 encoding strictly from `delta.content` against this device's local vocab.
+let entries = sql"SELECT code, word, seq, is_canonical FROM vocab ORDER BY seq ASC"
+.query_as<hemomnesis.types.VocabEntry>()?
+let vocab = hemomnesis.types.VocabIndex.from_entries(entries)
+let out = hemomnesis.codec.encode_sanitized(delta.content.clone(), mut vocab, true, false)
+
+for v in out.new_vocab {
+let code = v.code
+let word = v.word
+let seq = v.seq
+let _ = sql"INSERT INTO vocab(code, word, seq, is_canonical) VALUES($code, $word, $seq, 0)".exec()?
+}
+
+let id = delta.id.clone()
+let ns = delta.r#namespace.clone()
+let tags = delta.tags.clone()
+let encoded = out.encoded.clone()
+let content = delta.content.clone()
+let raw_b = content.len().to_i64()
+let enc_b = encoded.len().to_i64()
+let ts = delta.updated_at
+let _ = sql"INSERT INTO memories(id, namespace, tags, encoded, content, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced, deleted) VALUES($id, $ns, $tags, $encoded, $content, $raw_b, $enc_b, 0, $ts, 1, 0) ON CONFLICT(id) DO UPDATE SET namespace = excluded.namespace, tags = excluded.tags, encoded = excluded.encoded, content = excluded.content, raw_bytes = excluded.raw_bytes, encoded_bytes = excluded.encoded_bytes, vocab_epoch = 0, updated_at = excluded.updated_at, synced = 1, deleted = 0".exec()?
+}
+hemomnesis.types.DeltaDecision.ApplyTombstone => {
+let id = delta.id.clone()
+let ns = delta.r#namespace.clone()
+let ts = delta.updated_at
+let _ = sql"INSERT INTO memories(id, namespace, tags, encoded, content, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced, deleted) VALUES($id, $ns, '', '', '', 0, 0, 0, $ts, 1, 1) ON CONFLICT(id) DO UPDATE SET namespace = CASE WHEN excluded.namespace != '' THEN excluded.namespace ELSE memories.namespace END, tags = '', encoded = '', content = '', raw_bytes = 0, encoded_bytes = 0, vocab_epoch = 0, updated_at = excluded.updated_at, synced = 1, deleted = 1".exec()?
+}
+}
+dec
+}
+sql.Db.commit(tx_id)?
+decision
+} catch { e => {
+let _ = try { sql.Db.rollback(tx_id)? } catch { _ => () }
+fail e
+} }
 } } catch { e => fail map_sql_err(e) }
 }
 
-fn mark_memories_synced(ids: Vec<str>) fails { hemomnesis.types.HemomnesisError } {
+fn mark_deltas_synced(deltas: Vec<hemomnesis.types.MemoryDelta>) fails { hemomnesis.types.HemomnesisError } {
+if deltas.len() == 0 {
+return
+}
 try { provide { sql.sqlite.Open(path.clone(), sqlite_open_options()) } {
+ensure_deleted_column()?
 let tx_id = sql.Db.begin(sql.TxMode.Immediate)?
 try {
 provide { sql.InTx(tx_id) } {
-for id in ids {
-let _ = sql"UPDATE memories SET synced = 1 WHERE id = $id".exec()?
+for d in deltas {
+let id = d.id.clone()
+let ts = d.updated_at
+let del_i64: i64 = if d.deleted { 1 } else { 0 }
+let _ = sql"UPDATE memories SET synced = 1 WHERE id = $id AND updated_at = $ts AND deleted = $del_i64".exec()?
 }
 }
 sql.Db.commit(tx_id)?
@@ -292,78 +534,61 @@ fail e
 
 fn get_memory(id: str) -> Option<hemomnesis.types.MemoryRecord> fails { hemomnesis.types.HemomnesisError } {
 try { provide { sql.sqlite.Open(path.clone(), sqlite_open_options()) } {
-let rows = if has_content_column()? {
-sql"SELECT id, namespace, tags, encoded, content, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced FROM memories WHERE id = $id LIMIT 1"
-.query_as<hemomnesis.types.MemoryRecord>()?
-} else {
-sql"SELECT id, namespace, tags, encoded, NULL AS content, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced FROM memories WHERE id = $id LIMIT 1"
-.query_as<hemomnesis.types.MemoryRecord>()?
+select_record_by_id(id, false)?
+} } catch { e => fail map_sql_err(e) }
 }
-if rows.len() == 0 { .None } else { .Some(rows[0].clone()) }
+
+fn get_memory_record(id: str) -> Option<hemomnesis.types.MemoryRecord> fails { hemomnesis.types.HemomnesisError } {
+try { provide { sql.sqlite.Open(path.clone(), sqlite_open_options()) } {
+select_record_by_id(id, true)?
 } } catch { e => fail map_sql_err(e) }
 }
 
 fn list_memories(ns: Option<str>, limit: i64) -> Vec<hemomnesis.types.MemoryRecord> fails { hemomnesis.types.HemomnesisError } {
 try { provide { sql.sqlite.Open(path.clone(), sqlite_open_options()) } {
-let has_col = has_content_column()?
-match ns {
-.Some(ns_filter) => if has_col {
-sql"SELECT id, namespace, tags, encoded, content, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced FROM memories WHERE namespace = $ns_filter ORDER BY updated_at DESC, rowid DESC LIMIT $limit"
-.query_as<hemomnesis.types.MemoryRecord>()?
-} else {
-sql"SELECT id, namespace, tags, encoded, NULL AS content, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced FROM memories WHERE namespace = $ns_filter ORDER BY updated_at DESC, rowid DESC LIMIT $limit"
-.query_as<hemomnesis.types.MemoryRecord>()?
-}
-.None => if has_col {
-sql"SELECT id, namespace, tags, encoded, content, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced FROM memories ORDER BY updated_at DESC, rowid DESC LIMIT $limit"
-.query_as<hemomnesis.types.MemoryRecord>()?
-} else {
-sql"SELECT id, namespace, tags, encoded, NULL AS content, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced FROM memories ORDER BY updated_at DESC, rowid DESC LIMIT $limit"
-.query_as<hemomnesis.types.MemoryRecord>()?
-}
-}
+select_live_memories(ns, limit)?
 } } catch { e => fail map_sql_err(e) }
 }
 
 fn list_unsynced_memories() -> Vec<hemomnesis.types.MemoryRecord> fails { hemomnesis.types.HemomnesisError } {
 try { provide { sql.sqlite.Open(path.clone(), sqlite_open_options()) } {
-if has_content_column()? {
-sql"SELECT id, namespace, tags, encoded, content, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced FROM memories WHERE synced = 0 ORDER BY updated_at ASC"
-.query_as<hemomnesis.types.MemoryRecord>()?
-} else {
-sql"SELECT id, namespace, tags, encoded, NULL AS content, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced FROM memories WHERE synced = 0 ORDER BY updated_at ASC"
-.query_as<hemomnesis.types.MemoryRecord>()?
-}
+select_unsynced_records()?
 } } catch { e => fail map_sql_err(e) }
 }
 
 fn delete_memory(id: str) -> bool fails { hemomnesis.types.HemomnesisError } {
+let now_ts = std.sys.Clock.wall().ns / 1000000
 try { provide { sql.sqlite.Open(path.clone(), sqlite_open_options()) } {
-let existing = sql"SELECT COUNT(*) AS c FROM memories WHERE id = $id".query_as<CountRow>()?
-if existing.len() == 0 || existing[0].c == 0 {
-return false
-}
-let _ = sql"DELETE FROM memories WHERE id = $id".exec()?
-true
+delete_in_db(id, now_ts)?
 } } catch { e => fail map_sql_err(e) }
 }
 
-fn get_vocab_epoch() -> i64 fails { hemomnesis.types.HemomnesisError } {
+fn delete_memory_at(id: str, now_ts: i64) -> bool fails { hemomnesis.types.HemomnesisError } {
 try { provide { sql.sqlite.Open(path.clone(), sqlite_open_options()) } {
-let rows = sql"SELECT value FROM meta WHERE key = 'vocab_epoch' LIMIT 1".query_as<MetaRow>()?
-if rows.len() == 0 { 0 } else { std.num.parse_i64(rows[0].value) ?? 0 }
+delete_in_db(id, now_ts)?
 } } catch { e => fail map_sql_err(e) }
 }
 
 fn get_stats(vault_count: i64) -> hemomnesis.types.MemoryStats fails { hemomnesis.types.HemomnesisError } {
 try { provide { sql.sqlite.Open(path.clone(), sqlite_open_options()) } {
-let mc = sql"SELECT COUNT() AS c FROM memories".query_as<CountRow>()?[0].c
+let has_d = has_deleted_column()?
+let mc = if has_d {
+sql"SELECT COUNT() AS c FROM memories WHERE deleted = 0".query_as<CountRow>()?[0].c
+} else {
+sql"SELECT COUNT() AS c FROM memories".query_as<CountRow>()?[0].c
+}
+let tc: i64 = if has_d {
+sql"SELECT COUNT() AS c FROM memories WHERE deleted = 1".query_as<CountRow>()?[0].c
+} else {
+0
+}
 let vc = sql"SELECT COUNT() AS c FROM vocab".query_as<CountRow>()?[0].c
 let uc = sql"SELECT COUNT() AS c FROM memories WHERE synced = 0".query_as<CountRow>()?[0].c
-let uncan = sql"SELECT COUNT() AS c FROM vocab WHERE is_canonical = 0".query_as<CountRow>()?[0].c
-let sums = sql"SELECT COALESCE(SUM(raw_bytes), 0) AS raw_sum, COALESCE(SUM(encoded_bytes), 0) AS enc_sum FROM memories".query_as<ByteSumRow>()?[0]
-let epoch_rows = sql"SELECT value FROM meta WHERE key = 'vocab_epoch' LIMIT 1".query_as<MetaRow>()?
-let epoch = if epoch_rows.len() == 0 { 0 } else { std.num.parse_i64(epoch_rows[0].value) ?? 0 }
+let sums = if has_d {
+sql"SELECT COALESCE(SUM(raw_bytes), 0) AS raw_sum, COALESCE(SUM(encoded_bytes), 0) AS enc_sum FROM memories WHERE deleted = 0".query_as<ByteSumRow>()?[0]
+} else {
+sql"SELECT COALESCE(SUM(raw_bytes), 0) AS raw_sum, COALESCE(SUM(encoded_bytes), 0) AS enc_sum FROM memories".query_as<ByteSumRow>()?[0]
+}
 
 let saved_pct: i64 = if sums.raw_sum > 0 && sums.raw_sum >= sums.enc_sum {
 ((sums.raw_sum - sums.enc_sum) * 100) / sums.raw_sum
@@ -378,69 +603,17 @@ vault_count,
 total_raw_bytes: sums.raw_sum,
 total_encoded_bytes: sums.enc_sum,
 saved_percent: saved_pct,
-vocab_epoch: epoch,
+vocab_epoch: 0,
 unsynced_count: uc,
-uncanonical_vocab_count: uncan,
+uncanonical_vocab_count: 0,
+tombstone_count: tc,
 }
-} } catch { e => fail map_sql_err(e) }
-}
-
-fn reencode_all(
-canonical_vocab: Vec<hemomnesis.types.VocabEntry>,
-remap: Map<str, str>,
-new_epoch: i64,
-) -> i64 fails { hemomnesis.types.HemomnesisError } {
-try { provide { sql.sqlite.Open(path.clone(), sqlite_open_options()) } {
-let tx_id = sql.Db.begin(sql.TxMode.Immediate)?
-try {
-let rewritten = provide { sql.InTx(tx_id) } {
-
-// 1. Replace the local vocab table with the canonical Firebase dictionary.
-//    All rows are inserted with is_canonical = 1.
-sql.exec_script("DELETE FROM vocab")?
-for v in canonical_vocab {
-let code = v.code
-let word = v.word
-let seq = v.seq
-let _ = sql"INSERT INTO vocab(code, word, seq, is_canonical) VALUES($code, $word, $seq, 1)".exec()?
-}
-
-// 2. Rewrite every local memory whose payload changes under remap.
-let all_memories = if has_content_column()? {
-sql"SELECT id, namespace, tags, encoded, content, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced FROM memories"
-.query_as<hemomnesis.types.MemoryRecord>()?
-} else {
-sql"SELECT id, namespace, tags, encoded, NULL AS content, raw_bytes, encoded_bytes, vocab_epoch, updated_at, synced FROM memories"
-.query_as<hemomnesis.types.MemoryRecord>()?
-}
-let rewritten: i64 = 0
-for m in all_memories {
-let updated_encoded = hemomnesis.codec.reencode(m.encoded.clone(), remap.clone())
-let new_len = updated_encoded.len().to_i64()
-if updated_encoded != m.encoded {
-rewritten = rewritten + 1
-}
-let id = m.id
-let _ = sql"UPDATE memories SET encoded = $updated_encoded, encoded_bytes = $new_len, vocab_epoch = $new_epoch WHERE id = $id".exec()?
-}
-
-// 3. Advance the canonical vocabulary epoch.
-let epoch_str = "$new_epoch"
-let _ = sql"INSERT OR REPLACE INTO meta(key, value) VALUES('vocab_epoch', $epoch_str)".exec()?
-rewritten
-}
-sql.Db.commit(tx_id)?
-rewritten
-} catch { e => {
-let _ = try { sql.Db.rollback(tx_id)? } catch { _ => () }
-fail e
-} }
 } } catch { e => fail map_sql_err(e) }
 }
 }
 
 // ---------------------------------------------------------------------------
-// SQLite-backed layer for vault.db (physically separate file)
+// SQLite-backed layer for vault.db (physically separate file, strictly local)
 // ---------------------------------------------------------------------------
 
 pub layer VaultStore.Sqlite(path: str): VaultStore needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
@@ -552,7 +725,7 @@ if terms.len() == 0 || limit <= 0 {
 return []
 }
 
-// No silent cap: list_memories with an unbounded limit returns every
+// No silent cap: list_memories with an unbounded limit returns every live
 // candidate, already ordered most-recent-first for the tie-break below.
 let candidates = MemoryStore.list_memories(ns, 9223372036854775807)?
 

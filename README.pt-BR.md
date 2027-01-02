@@ -177,10 +177,47 @@ busque com as palavras da própria memória.
 **Armazenamento**: dois arquivos SQLite comuns (driver puro em Blood),
 `memory.db` e `vault.db`. Faça backup como qualquer arquivo.
 
-**Sync canônico (opcional)**: com Firebase configurado, `hemomnesis sync`
-reconcilia o vocabulário local com um dicionário canônico no Firestore e
-re-codifica todas as memórias, para vários dispositivos/agentes concordarem
-com o significado de cada código. Sync do cofre só com `--sync-vault`.
+**Sync por deltas (opcional)**: com Firebase configurado, `hemomnesis sync`
+troca apenas deltas de memórias — nunca tabelas de vocabulário, códigos
+Base62 ou segredos do cofre.
+
+### Protocolo de sync (vocabulário estritamente local)
+
+- **O que é trocado**: deltas paginados de memórias no Firestore em
+  `users/{uid}/hemomnesis_memories/{memory_id}` (paginação via
+  `nextPageToken`). Cada documento contém estritamente:
+  `id`, `namespace`, `tags`, `content` fiel sanitizado, `updated_at` (ms) e
+  `deleted` (flag booleana de tombstone).
+- **Vocabulário estritamente local**: códigos Base62 são um detalhe puramente
+  local de indexação/busca em cada dispositivo — nunca sincronizados, nunca
+  alocados globalmente e nunca recodificados entre dispositivos. Ao receber
+  uma memória remota viva, a réplica guarda `content` como fonte da verdade e
+  deriva `encoded` localmente com seu próprio vocabulário.
+- **Tombstones e resolução de conflitos**: deletar uma memória localmente
+  grava um tombstone (`deleted = 1`, `synced = 0`, conteúdo/encoded limpos)
+  para que a deleção se propague.
+  - *Viva vs. viva*: `updated_at` estritamente mais novo vence
+    (`remote.updated_at > local.updated_at`).
+  - *Tombstone vs. viva*: tombstone vence atualizações mais antigas **ou
+    iguais** (`tombstone.updated_at >= live.updated_at`), garantindo que uma
+    réplica desatualizada nunca ressuscite uma memória deletada.
+  - *Revival*: apenas um save vivo **estritamente mais novo** do mesmo ID
+    (`live.updated_at > tombstone.updated_at`) pode reviver uma memória em
+    tombstone.
+  - *Idempotência*: o pull ocorre antes do push (evitando que uma cópia local
+    antiga sobrescreva um tombstone remoto), e reaplicar o mesmo delta não
+    altera nada.
+- **Cofre NUNCA é sincronizado**: `vault.db` permanece estritamente local em
+  cada dispositivo (`--sync-vault` / `sync_vault` não existem mais). O campo
+  `content` sincronizado carrega apenas placeholders `{{v:<id>}}`.
+- **Mudança incompatível (breaking change) vs. protocolo anterior**: este
+  redesenho substitui o protocolo experimental anterior de vocabulário
+  canônico (`hemomnesis_vocab_words`, `hemomnesis_vocab_codes`,
+  `hemomnesis_vault` e campos `encoded`/`vocab_epoch`). Dados antigos no
+  Firestore não são compatíveis — limpe as coleções antigas e faça redeploy de
+  [`firebase/firestore.rules`](firebase/firestore.rules) antes de
+  sincronizar. Bancos SQLite `memory.db` locais migram automaticamente de
+  forma idempotente (adicionando a coluna `deleted`).
 
 ## Configuração
 

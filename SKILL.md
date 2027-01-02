@@ -24,8 +24,9 @@ network, no API key. Repository: https://github.com/HerreraCarlos81/hemomnesis
 - `memory_stats()` — counts, vocabulary size, compression ratio.
 - `vault_reveal(ref_id)` — reveal a `{{v:<id>}}` secret. Call only when the
   user explicitly needs the value used; never log or repeat it unnecessarily.
-- `memory_sync(sync_vault?)` — optional Firebase canonical sync (experimental).
-  Leave `sync_vault` false unless the user explicitly asks.
+- `memory_sync()` — optional Firebase delta sync (experimental). Exchanges
+  memory deltas with tombstones; local Base62 vocabulary and `vault.db` are
+  strictly local and never synced.
 
 ## Best practices
 
