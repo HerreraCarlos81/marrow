@@ -1670,3 +1670,68 @@ assert ns_b_hits[0].id == "m_vb"
 }
 }
 }
+
+test "mmr search: near-duplicates diversified so diverse doc enters top-k ahead of 3rd near-duplicate at default lambda" {
+provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+provide {
+hemomnesis.store.MemoryStore.Sqlite("/mmr_div.db"),
+hemomnesis.store.VaultStore.Sqlite("/mmr_div_v.db"),
+} {
+hemomnesis.store.MemoryStore.init()?
+hemomnesis.store.VaultStore.init()?
+
+// Three near-duplicate memories (6 tokens, sharing 5 tokens) with higher timestamps & shorter length
+// so pure BM25 ranks all 3 ahead of the diverse 7-token alternative.
+let _ = hemomnesis.store.save("deploy pipeline production server docker alpha", "ops", "", true, "m_dup1", 500)?
+let _ = hemomnesis.store.save("deploy pipeline production server docker beta", "ops", "", true, "m_dup2", 400)?
+let _ = hemomnesis.store.save("deploy pipeline production server docker gamma", "ops", "", true, "m_dup3", 300)?
+let _ = hemomnesis.store.save("deploy checklist rollback canary metrics staging notes", "ops", "", true, "m_div", 200)?
+
+// Default lambda (0.7) via store.search: diverse doc enters top-3 ahead of the 2nd & 3rd near-duplicates.
+let hits = hemomnesis.store.search("deploy", .Some("ops"), 3)?
+assert hits.len() == 3
+assert hits[0].id == "m_dup1"
+assert hits[1].id == "m_div"
+assert hits[2].id == "m_dup2"
+}
+}
+}
+
+test "mmr search: lambda=1.0 reproduces pure BM25 order" {
+provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+provide {
+hemomnesis.store.MemoryStore.Sqlite("/mmr_bm25.db"),
+hemomnesis.store.VaultStore.Sqlite("/mmr_bm25_v.db"),
+} {
+hemomnesis.store.MemoryStore.init()?
+hemomnesis.store.VaultStore.init()?
+
+let _ = hemomnesis.store.save("deploy pipeline production server docker alpha", "ops", "", true, "m_dup1", 500)?
+let _ = hemomnesis.store.save("deploy pipeline production server docker beta", "ops", "", true, "m_dup2", 400)?
+let _ = hemomnesis.store.save("deploy pipeline production server docker gamma", "ops", "", true, "m_dup3", 300)?
+let _ = hemomnesis.store.save("deploy checklist rollback canary metrics staging notes", "ops", "", true, "m_div", 200)?
+let _ = hemomnesis.store.save("deploy runbook escalation rotation pagerduty schedule alert policy archive", "ops", "", true, "m_long", 600)?
+
+// Pure BM25 (lambda = 1.0): shorter 6-token near-duplicates rank 1,2,3 (ties by recency),
+// followed by 7-token m_div, then 9-token m_long (despite newest timestamp).
+let all_bm25 = hemomnesis.store.search_with_mmr("deploy", .Some("ops"), 5, 1.0)?
+assert all_bm25.len() == 5
+assert all_bm25[0].id == "m_dup1"
+assert all_bm25[1].id == "m_dup2"
+assert all_bm25[2].id == "m_dup3"
+assert all_bm25[3].id == "m_div"
+assert all_bm25[4].id == "m_long"
+assert all_bm25[0].score == all_bm25[1].score
+assert all_bm25[1].score == all_bm25[2].score
+assert all_bm25[2].score > all_bm25[3].score
+assert all_bm25[3].score > all_bm25[4].score
+
+// Top-3 at lambda = 1.0 strictly equals the first 3 of pure BM25 (near-duplicates dominate).
+let top3_bm25 = hemomnesis.store.search_with_mmr("deploy", .Some("ops"), 3, 1.0)?
+assert top3_bm25.len() == 3
+assert top3_bm25[0].id == "m_dup1"
+assert top3_bm25[1].id == "m_dup2"
+assert top3_bm25[2].id == "m_dup3"
+}
+}
+}

@@ -140,6 +140,18 @@ score: m.score,
 }
 }
 
+/// Capped response envelope returned by MCP `memory_search` and `memory_list`.
+/// Always wraps `results` with `returned`, `total`, and `truncated` so clients
+/// can detect output-cap truncation explicitly (including when a single first
+/// result exceeds `max_chars`).
+@derive(std.Json, Eq, Show)
+pub struct McpMemoryPage {
+pub results: Vec<McpMemory>,
+pub returned: i64,
+pub total: i64,
+pub truncated: bool,
+}
+
 /// Non-convertible or sensitive item stored exclusively in vault.db.
 /// Kept physically isolated from memory.db and NEVER synced to Firebase.
 @derive(sql.Row, std.Json, Eq, Show)

@@ -171,8 +171,9 @@ to separate projects inside one store.
 
 ```sh
 hemomnesis save "Carlos prefers ethanol: measured 11.8 km/l vs 12.5 gasoline" --ns global
-hemomnesis search "ethanol consumption"          # ranked, accent-insensitive, fuzzy
+hemomnesis search "ethanol consumption"          # ranked (BM25 + MMR), accent-insensitive, fuzzy
 hemomnesis search "notebook orcameto"            # typo? fuzzy still finds "orcamento"
+hemomnesis search "deploy" --lambda 1.0          # disable MMR for pure BM25 order
 hemomnesis list --ns global --limit 20
 hemomnesis delete m_xxxxxxxx
 hemomnesis vault-reveal '{{v:a_xxxxxxxx}}'       # only when you truly need the secret
@@ -193,18 +194,34 @@ hemomnesis stats
    allocating the next sequential code for unseen words. Codes are
    space-separated, so token lookup is exact and unambiguous.
 
-**Searching** converts query words to codes the same way and scores every
-memory by how many distinct query terms it contains:
+**Searching** converts query words to codes the same way and ranks matching
+memories via an inverted postings index with BM25 (`k1=1.2`, `b=0.75`,
+non-negative IDF) multiplied by match weights, followed by **Maximal Marginal
+Relevance (MMR)** diversification:
 
-- Exact term match: weight **1.0**. Known words never expand.
-- Unknown term (typo, prefix, plural…): fuzzy expansion over the vocabulary —
+- Exact term match: weight **1.0**; known morphological singular/plural
+  variants: **0.7**.
+- Unknown term (typo, prefix…): fuzzy expansion over the vocabulary —
   direct prefix **0.5**, edit distance 1 **0.4**, edit distance 2 **0.3**
   (long terms only). So `orcameto` still finds `orcamento`, ranked below an
   exact hit.
-- Results sort by score, then recency. There is no candidate ceiling: the
-  whole store is scored, only the winners are decoded.
+- **MMR diversification:** after BM25 scoring, top-`k` results are selected
+  iteratively via `lambda * norm_bm25 - (1 - lambda) * max_jaccard`, where
+  similarity is **Jaccard overlap over encoded Base62 code sets** (keeping
+  near-duplicate memories from dominating top-`k` when diverse relevant
+  alternatives exist). Default `lambda` is **0.7** (configurable via MCP
+  `memory_search` `lambda` or CLI `--lambda`); `lambda = 1.0` reproduces pure
+  BM25 order (`score DESC`, then recency).
 - Accents never matter, in either direction. Synonyms do not match — search
   with words from the memory itself.
+
+**MCP output cap:** `memory_search` and `memory_list` return a JSON object
+`{"results": [...], "returned": N, "total": M, "truncated": bool}` capped by
+`max_chars` (serialized UTF-8 character length as a token proxy at ~4
+chars/token; default **8000** chars ≈ **2000** tokens). Whole results beyond
+the cap are dropped — text is never cut mid-string and JSON is never emitted
+partially. The first result is always included even if it alone exceeds
+`max_chars`, signaling `"truncated": true`.
 
 **Storage** is two plain SQLite files (pure-Blood driver): `memory.db`
 (vocabulary + encoded memories) and `vault.db` (secrets). Back them up like
